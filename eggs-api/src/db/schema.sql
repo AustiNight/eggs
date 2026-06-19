@@ -91,11 +91,27 @@ create index if not exists shopping_plans_event_id on shopping_plans(event_id);
 create index if not exists reconcile_records_event_id on reconcile_records(event_id);
 create index if not exists reconcile_records_user_id on reconcile_records(user_id);
 
--- Updated_at trigger
+-- Row Level Security: deny-by-default for anon/authenticated. The Worker is the
+-- sole DB client and connects with the service_role key (bypasses RLS); auth is
+-- enforced in the app against Clerk user ids, not Supabase Auth. See
+-- migrations/003_enable_rls.sql for the full rationale.
+alter table users             enable row level security;
+alter table events            enable row level security;
+alter table dishes            enable row level security;
+alter table ingredient_pool   enable row level security;
+alter table shopping_plans    enable row level security;
+alter table reconcile_records enable row level security;
+
+-- Updated_at trigger. search_path is pinned to '' (empty) to satisfy the
+-- "Function Search Path Mutable" advisor; now() resolves via pg_catalog, which
+-- is always implicitly searched, so the empty search_path is safe here.
 create or replace function update_updated_at()
-returns trigger as $$
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
 begin new.updated_at = now(); return new; end;
-$$ language plpgsql;
+$$;
 
 drop trigger if exists events_updated_at on events;
 create trigger events_updated_at

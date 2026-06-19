@@ -1,6 +1,6 @@
 # E.G.G.S. Test Coverage Matrix
 
-**Last updated:** 2026-06-10  
+**Last updated:** 2026-06-19  
 **Rule:** Every new feature or change that may impact automated testing must update this file — even if the automation isn't written yet. The matrix is the source of truth for what tests *should* exist.
 
 ---
@@ -361,6 +361,19 @@
 Section grows as WS1 tasks land (plan wiring, UI).
 
 **Spike outcome (2026-06):** no binding recipe cracked for any non-API banner — see `docs/superpowers/research/2026-06-store-binding-findings.md`. Non-API store prices therefore cap at `page_verified_unbound` ("Online price") until a deeper per-banner store-selection mechanism lands. Only Kroger/Walmart API prices reach `verified`.
+
+---
+
+## Database Security — RLS (2026-06)
+
+Access model: Clerk auth (not Supabase Auth) + Worker is sole DB client via `service_role` (bypasses RLS). RLS is enabled deny-by-default on all `public` tables to close the anon/Data-API path; per-row authz is enforced in the Worker against Clerk user ids. See `eggs-api/src/db/migrations/003_enable_rls.sql`.
+
+| Test Case | Type | Web | MWeb | iOS | And | File | Notes |
+|-----------|------|-----|------|-----|-----|------|-------|
+| RLS enabled on all 6 public tables | Manual | ➖ | ➖ | ➖ | ➖ | SQL Editor | Verified 2026-06-19: `relrowsecurity=true`, 0 policies on all 6 |
+| Anon/Data-API key cannot read any table | 📋 | 📋 | ➖ | ➖ | ➖ | `e2e/rls.spec.ts` | Hit REST endpoint with anon key → expect 0 rows / 401 |
+| Worker (service_role) retains full CRUD post-RLS | E2E | 📋 | 📋 | ➖ | ➖ | existing plan/event E2E | Covered indirectly by plan-create flow; service_role bypasses RLS |
+| `update_updated_at` search_path pinned | Manual | ➖ | ➖ | ➖ | ➖ | SQL Editor | `proconfig = {search_path=""}`; clears advisor warning |
 
 ---
 
