@@ -66,3 +66,7 @@ app.onError((err, c) => {
 app.notFound((c) => c.json({ error: 'Not found' }, 404))
 
 export default app
+
+// Private service-binding-only RPC entrypoint for other Workers on this
+// account (see docs/catalog-rpc.md). Named exports are not HTTP-routable.
+export { CatalogRPC } from './rpc/catalog-rpc.js'

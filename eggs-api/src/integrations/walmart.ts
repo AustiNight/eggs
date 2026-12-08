@@ -17,6 +17,16 @@ import type { StoreAdapter, StoreSearchInput, StoreSearchResult } from './StoreA
 import { matchesBrand } from '../lib/brands.js'
 import { parseSize, BASE_DIMENSION } from '../lib/units.js'
 import { stripUnitNoise } from '../lib/queryStrip.js'
+import { CatalogRpcError, readErrorBody } from './upstream-error.js'
+
+/** Walmart Affiliate search returns at most 25 items per request. */
+export const WALMART_MAX_PAGE_SIZE = 25
+
+export interface WalmartSearchPage {
+  items: WalmartProduct[]
+  /** Upstream `totalResults`, when Walmart reports it. */
+  totalResults?: number
+}
 
 const DEFAULT_WALMART_BASE = 'https://developer.api.walmart.com/api-proxy/service/affil/product/v2'
 
@@ -107,6 +117,65 @@ export class WalmartClient implements StoreAdapter {
       | { items?: WalmartProduct[] }
       | null
     return data?.items ?? []
+  }
+
+  /**
+   * Strict variant of searchProducts used by the CatalogRPC entrypoint.
+   * Unlike searchProducts it THROWS a CatalogRpcError on any upstream failure,
+   * so callers can tell "Walmart failed" apart from "Walmart found nothing".
+   * `start` is Walmart's 1-based offset into the result set; omitted on page 1.
+   * Does not change searchProducts (EGGs' own price-plan path).
+   */
+  async searchProductsStrict(
+    query: string,
+    opts: { numItems: number; start?: number; zipCode?: string }
+  ): Promise<WalmartSearchPage> {
+    const url = new URL(`${this.baseUrl}/search`)
+    url.searchParams.set('query', query)
+    url.searchParams.set('publisherId', this.publisherId)
+    url.searchParams.set('numItems', String(opts.numItems))
+    if (opts.start !== undefined) url.searchParams.set('start', String(opts.start))
+    if (opts.zipCode) url.searchParams.set('zipCode', opts.zipCode)
+
+    let headers: Record<string, string>
+    try {
+      headers = await this.signHeaders()
+    } catch (err) {
+      throw new CatalogRpcError(
+        'NOT_CONFIGURED',
+        'walmart',
+        `could not sign request (check WALMART_PRIVATE_KEY): ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
+
+    let res: Response
+    try {
+      res = await this.fetchImpl(url.toString(), { headers })
+    } catch (err) {
+      throw new CatalogRpcError('UPSTREAM_NETWORK', 'walmart', `search request failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    if (!res.ok) {
+      throw new CatalogRpcError('UPSTREAM_HTTP', 'walmart', `search HTTP ${res.status}: ${await readErrorBody(res)}`, res.status)
+    }
+
+    let data: unknown
+    try {
+      data = await res.json()
+    } catch (err) {
+      throw new CatalogRpcError('UPSTREAM_BAD_RESPONSE', 'walmart', `search body was not JSON: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    if (!data || typeof data !== 'object') {
+      throw new CatalogRpcError('UPSTREAM_BAD_RESPONSE', 'walmart', 'search body was not a JSON object')
+    }
+    const body = data as { items?: unknown; totalResults?: unknown }
+    // Walmart omits `items` entirely when nothing matches — that is a real "no results".
+    if (body.items !== undefined && !Array.isArray(body.items)) {
+      throw new CatalogRpcError('UPSTREAM_BAD_RESPONSE', 'walmart', 'search `items` was not an array')
+    }
+    return {
+      items: (body.items as WalmartProduct[] | undefined) ?? [],
+      ...(typeof body.totalResults === 'number' ? { totalResults: body.totalResults } : {}),
+    }
   }
 
   /**

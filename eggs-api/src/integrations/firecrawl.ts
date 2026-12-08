@@ -1,6 +1,8 @@
 // Firecrawl v2 scrape client (WS1 verification-fetch fallback).
 // Used when direct Worker fetch hits a bot wall, or a binding recipe needs
 // cookies/actions. Smoke-tested 2026-06-09: H-E-B product page on basic proxy.
+import { CatalogRpcError, readErrorBody } from './upstream-error.js'
+
 export type FirecrawlAction =
   | { type: 'wait'; milliseconds: number }
   | { type: 'click'; selector: string }
@@ -23,6 +25,44 @@ export interface ScrapeResult {
   markdown: string
   statusCode: number
   sourceUrl: string
+}
+
+/** Firecrawl v2 `product` format object (deterministic, from on-page structured data). */
+export interface FirecrawlProduct {
+  title?: string
+  brand?: string
+  category?: string
+  url?: string
+  description?: string
+  variants?: Array<{
+    id?: string
+    sku?: string
+    title?: string
+    gtin?: string
+    values?: Record<string, string>
+    price?: { amount?: number; currency?: string; formatted?: string }
+    sale?: { originalPrice?: { amount?: number; currency?: string; formatted?: string } }
+    availability?: { inStock?: boolean | null; text?: string }
+    images?: Array<{ url?: string; alt?: string }>
+  }>
+}
+
+/** The parts of a Firecrawl v2 scrape `data` object the strict path reads. */
+export interface FirecrawlProductScrape {
+  markdown: string
+  product: FirecrawlProduct | null
+  images: string[]
+  metadata: {
+    title?: string
+    description?: string
+    ogTitle?: string
+    ogDescription?: string
+    ogImage?: string
+    sourceURL?: string
+    url?: string
+    statusCode?: number
+    [k: string]: unknown
+  }
 }
 
 export class FirecrawlClient {
@@ -71,6 +111,60 @@ export class FirecrawlClient {
     } catch (err) {
       console.warn('[firecrawl] scrape threw', err instanceof Error ? err.message : err)
       return null
+    }
+  }
+
+  /**
+   * Strict product scrape used by the CatalogRPC entrypoint. Requests
+   * markdown + Firecrawl's deterministic `product` structured extraction +
+   * the page's `images` list. THROWS a CatalogRpcError on any failure
+   * (network, non-2xx from Firecrawl, success:false, or a non-2xx target
+   * page). No client-side timeout; Firecrawl's own default applies.
+   * scrape() above is unchanged.
+   */
+  async scrapeProductStrict(url: string): Promise<FirecrawlProductScrape> {
+    let res: Response
+    try {
+      res = await this.fetchImpl('https://api.firecrawl.dev/v2/scrape', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url,
+          formats: ['markdown', 'product', 'images'],
+          onlyMainContent: true,
+          proxy: 'auto',
+        }),
+      })
+    } catch (err) {
+      throw new CatalogRpcError('UPSTREAM_NETWORK', 'firecrawl', `scrape request failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    if (!res.ok) {
+      throw new CatalogRpcError('UPSTREAM_HTTP', 'firecrawl', `scrape HTTP ${res.status}: ${await readErrorBody(res)}`, res.status)
+    }
+    let body: unknown
+    try {
+      body = await res.json()
+    } catch (err) {
+      throw new CatalogRpcError('UPSTREAM_BAD_RESPONSE', 'firecrawl', `scrape body was not JSON: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    const parsed = body as { success?: boolean; error?: string; data?: Record<string, unknown> } | null
+    if (!parsed || typeof parsed !== 'object') {
+      throw new CatalogRpcError('UPSTREAM_BAD_RESPONSE', 'firecrawl', 'scrape body was not a JSON object')
+    }
+    if (parsed.success === false || !parsed.data || typeof parsed.data !== 'object') {
+      throw new CatalogRpcError('UPSTREAM_BAD_RESPONSE', 'firecrawl', `scrape unsuccessful: ${parsed.error ?? 'no data in response'}`)
+    }
+    const data = parsed.data
+    const metadata = (data.metadata && typeof data.metadata === 'object' ? data.metadata : {}) as FirecrawlProductScrape['metadata']
+    const statusCode = metadata.statusCode
+    if (typeof statusCode === 'number' && (statusCode < 200 || statusCode >= 300)) {
+      throw new CatalogRpcError('TARGET_HTTP_STATUS', 'firecrawl', `target page ${url} answered HTTP ${statusCode}`, statusCode)
+    }
+    return {
+      markdown: typeof data.markdown === 'string' ? data.markdown : '',
+      product: data.product && typeof data.product === 'object' ? (data.product as FirecrawlProduct) : null,
+      images: Array.isArray(data.images) ? (data.images.filter(i => typeof i === 'string') as string[]) : [],
+      metadata,
     }
   }
 }
