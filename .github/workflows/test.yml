@@ -54,7 +54,8 @@ jobs:
   # ── E2E smoke tests ─────────────────────────────────────────────────────────
   e2e-smoke:
     name: E2E Smoke Tests
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, which Playwright 1.59 cannot install browsers on.
+    runs-on: ubuntu-24.04
     needs: [unit-api, unit-frontend]
     steps:
       - uses: actions/checkout@v4
