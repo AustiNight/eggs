@@ -18,7 +18,7 @@ export const test = base.extend<{ authedPage: Page }>({
 
     await page.goto('/sign-in')
     await page.getByLabel(/email/i).fill(email)
-    await page.getByLabel(/password/i).fill(password)
+    await page.getByLabel(/^password$/i).fill(password)
     await page.getByRole('button', { name: /sign in|continue/i }).click()
     await page.waitForURL('**/dashboard', { timeout: 15000 })
 
