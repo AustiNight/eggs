@@ -283,7 +283,7 @@ export async function resolveItem(
     const llmCall = provider.complete({
       system: systemPrompt,
       messages,
-      maxTokens: 1024,
+      maxTokens: 16000,
       tools: BOTH_TOOLS,
       toolChoice,
     })

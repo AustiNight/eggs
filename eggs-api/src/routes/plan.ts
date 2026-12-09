@@ -529,7 +529,6 @@ ${itemLines}`
 
   // ── Pass 2 — Format via forced tool call ───────────────────────────────────
   const citationList = (researchResult.citations ?? [])
-    .slice(0, 150)
     .map((c, i) => `${i + 1}. ${c.url}${c.title ? ` — ${c.title}` : ''}`)
     .join('\n')
 
@@ -580,7 +579,7 @@ Emit the shopping plan now via record_shopping_plan.`
   const recordCall = formatResult.toolCalls?.find(tc => tc.name === 'record_shopping_plan')
   if (!recordCall) {
     console.error('[searchNonApiStores pass2] model did not call record_shopping_plan despite forced tool_choice. Text preview:',
-      formatResult.content.slice(0, 300))
+      formatResult.content)
     return { stores: [], pass1Failed: false, pass2Failed: true }
   }
 
@@ -1460,7 +1459,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
         role: 'user',
         content: buildNarrativePrompt(narrativeFacts),
       }],
-      maxTokens: 200,
+      maxTokens: 16000,
       jsonMode: false,
     })
     planNarrative = narrativeResult.content.trim()

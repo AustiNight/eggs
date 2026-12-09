@@ -231,7 +231,7 @@ export async function gradeCandidates(
     const llmPromise = provider.complete({
       system: SYSTEM_PROMPT,
       messages: [{ role: 'user', content: buildUserPrompt(uncachedReq) }],
-      maxTokens: 1024,
+      maxTokens: 16000,
       jsonMode: true,
     })
 

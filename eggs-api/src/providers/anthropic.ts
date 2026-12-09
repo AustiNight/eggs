@@ -76,7 +76,7 @@ export class AnthropicProvider implements ModelProvider {
 
     if (!response.ok) {
       const err = await response.text()
-      console.error('[anthropic] API error status', response.status, 'body:', err.slice(0, 1000))
+      console.error('[anthropic] API error status', response.status, 'body:', err)
       throw new Error(`Anthropic API error ${response.status}: ${err}`)
     }
 

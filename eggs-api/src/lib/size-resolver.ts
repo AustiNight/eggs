@@ -261,7 +261,7 @@ export async function resolveProductSize(
               content: `Fetch this product page and extract the net package weight: ${productUrl}\n\nProduct name hint: ${[brand, name].filter(Boolean).join(' ')}\n\nRespond with ONLY JSON like {"quantity": 32, "unit": "oz"} or null if not found.`
             }
           ],
-          maxTokens: 256,
+          maxTokens: 16000,
           tools: [WEB_FETCH_TOOL],
         })
 
@@ -295,7 +295,7 @@ export async function resolveProductSize(
             content: `Search for the net package weight of: ${searchQuery}\n\nRespond with ONLY JSON like {"quantity": 32, "unit": "oz"} or null if not found.`
           }
         ],
-        maxTokens: 256,
+        maxTokens: 16000,
         tools: [WEB_SEARCH_TOOL],
       })
 

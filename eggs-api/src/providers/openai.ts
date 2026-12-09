@@ -11,8 +11,9 @@ export class OpenAIProvider implements ModelProvider {
         Authorization: `Bearer ${this.apiKey}`
       },
       body: JSON.stringify({
-        model: 'gpt-4o-mini',
-        max_tokens: params.maxTokens ?? 4096,
+        model: 'gpt-6-luna',
+        // gpt-6.x rejects max_tokens; max_completion_tokens also covers reasoning tokens
+        max_completion_tokens: params.maxTokens ?? 16000,
         response_format: params.jsonMode ? { type: 'json_object' } : undefined,
         messages: [
           { role: 'system', content: params.system },
