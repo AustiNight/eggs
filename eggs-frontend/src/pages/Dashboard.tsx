@@ -277,13 +277,16 @@ function MonthlyActivityChart({ plans, events }: { plans: ShoppingPlanRecord[]; 
 
 // ─── Free tier usage bar ──────────────────────────────────────────────────────
 
-function FreeTierBar({ used, limit }: { used: number; limit: number }) {
+// The server limit applies to shopping lists AND events separately (either one
+// reaching the limit blocks new searches), so both counts are shown.
+function FreeTierBar({ lists, events, limit }: { lists: number; events: number; limit: number }) {
+  const used = Math.max(lists, events)
   const pct = Math.min((used / limit) * 100, 100)
   const over = used >= limit
   return (
     <div className="rounded-xl p-4" style={{ backgroundColor: '#1e293b', border: '1px solid #334155' }}>
       <div className="flex items-center justify-between mb-3">
-        <span className="text-xs font-semibold text-white">Free Plan · {used}/{limit} this month</span>
+        <span className="text-xs font-semibold text-white">Free Plan · {lists}/{limit} shopping lists · {events}/{limit} events this month</span>
         <Link to="/settings"
           className="text-xs font-semibold px-3 py-1 rounded-full transition-opacity hover:opacity-90"
           style={{ backgroundColor: '#fbbf24', color: '#0f172a', boxShadow: '0 0 14px rgba(251,191,36,0.35)' }}>
@@ -351,7 +354,8 @@ export default function Dashboard() {
   const isPro = profile?.subscription_tier === 'pro' || profile?.subscription_tier === 'team' as string
   const FREE_LIMIT = 3
   const currentMonth = new Date().toISOString().slice(0, 7)
-  const usageThisMonth = events.filter(e => e.created_at.startsWith(currentMonth)).length
+  const eventsThisMonth = events.filter(e => e.created_at.startsWith(currentMonth)).length
+  const listsThisMonth = plans.filter(p => p.generated_at.startsWith(currentMonth)).length
 
   // Insight computations
   const totalTracked = plans.reduce((s, p) => s + getPlanTotal(p), 0)
@@ -393,7 +397,7 @@ export default function Dashboard() {
 
         {/* Free tier bar — only for free users */}
         {!isPro && !loading && (
-          <FreeTierBar used={usageThisMonth} limit={FREE_LIMIT} />
+          <FreeTierBar lists={listsThisMonth} events={eventsThisMonth} limit={FREE_LIMIT} />
         )}
 
         {/* Quick actions 2×2 */}
