@@ -332,3 +332,142 @@ describe('KrogerClient.getPriceForIngredient — legacy shim', () => {
     expect(result!.matchedLocationId).toBe('loc-1')
   })
 })
+
+// ─── Accuracy batch 2026-12: findForRequest ──────────────────────────────────
+
+function kp(description: string, size: string, regular: number, extra: { promo?: number; uri?: string; stock?: string; id?: string } = {}) {
+  const id = extra.id ?? description.replace(/\W+/g, '-').slice(0, 20) + size.replace(/\W+/g, '')
+  return {
+    productId: id,
+    productPageURI: extra.uri,
+    description,
+    brand: 'Kroger',
+    items: [{ itemId: `i-${id}`, price: { regular, promo: extra.promo ?? 0 }, size, soldBy: 'UNIT', inventory: { stockLevel: extra.stock ?? 'HIGH' } }],
+    images: [],
+  }
+}
+
+function sequenceFetch(productResponses: Array<() => Response>): { fetch: typeof fetch; productCalls: string[] } {
+  const productCalls: string[] = []
+  let n = 0
+  const f = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/connect/oauth2/token')) return new Response(JSON.stringify(makeTokenResponse()), { status: 200 })
+    if (url.includes('/products')) {
+      productCalls.push(url)
+      const r = productResponses[Math.min(n, productResponses.length - 1)]
+      n++
+      return r()
+    }
+    return new Response('not found', { status: 404 })
+  }) as unknown as typeof fetch
+  return { fetch: f, productCalls }
+}
+const ok = (products: unknown[], total?: number) => () =>
+  new Response(JSON.stringify({ data: products, meta: { pagination: { start: 0, limit: 50, total: total ?? products.length } } }), { status: 200 })
+const denied = () => new Response('<HTML><TITLE>Access Denied</TITLE></HTML>', { status: 403 })
+
+describe('KrogerClient.findForRequest — pick by match and requested amount', () => {
+  const eggs = [
+    kp('Kroger® Grade A Large White Eggs', '18 ct', 2.79, { uri: '/p/kroger-grade-a-large-white-eggs/0001111060933?cid=x' }),
+    kp('Kroger® Grade A Large White Eggs', '12 ct', 1.89, { uri: '/p/kroger-grade-a-large-white-eggs/0001111060932?cid=x' }),
+    kp('Kroger® Grade A Extra Large White Eggs', '12 ct', 1.09),
+  ]
+
+  it('a dozen large eggs returns the 12 ct carton, not the first result (18 ct) or the cheaper extra large', async () => {
+    const { fetch, productCalls } = sequenceFetch([ok(eggs)])
+    const client = new KrogerClient('id', 'secret', fetch)
+    const r = await client.findForRequest({ name: 'large eggs', quantity: 1, unit: 'dozen' }, { locationIds: ['loc-1'] })
+    expect(r.found?.regularPrice).toBe(1.89)
+    expect(r.found?.pricedSize).toEqual({ quantity: 12, unit: 'each' })
+    expect(r.found?.size).toBe('12 ct')
+    expect(r.found?.cost.lineTotal).toBe(1.89)
+    expect(r.found?.matchReason).toMatch(/large, egg/)
+    expect(r.considered).toBe(3)
+    expect(r.matchedCount).toBe(2)
+    expect(r.errors).toEqual([])
+    expect(new URL(productCalls[0]).searchParams.get('filter.limit')).toBe('50')
+  })
+
+  it('links to the product page Kroger itself gives (productPageURI)', async () => {
+    const { fetch } = sequenceFetch([ok(eggs)])
+    const r = await new KrogerClient('id', 'secret', fetch).findForRequest({ name: 'large eggs', quantity: 1, unit: 'dozen' }, { locationIds: ['loc-1'] })
+    expect(r.found?.productUrl).toBe('https://www.kroger.com/p/kroger-grade-a-large-white-eggs/0001111060932?cid=x')
+  })
+
+  it('keeps the ratio in the search query (was stripped, which returned 93/7 beef)', async () => {
+    const { fetch, productCalls } = sequenceFetch([ok([kp('Kroger® 80/20 Ground Beef Roll 1 LB', '1 lb', 6.99, { promo: 5.99 })])])
+    const r = await new KrogerClient('id', 'secret', fetch).findForRequest({ name: 'ground beef 80/20', quantity: 1, unit: 'lb' }, { locationIds: ['loc-1'] })
+    expect(new URL(productCalls[0]).searchParams.get('filter.term')).toBe('ground beef 80/20')
+    expect(r.found?.promoPrice).toBe(5.99)
+    expect(r.found?.cost.lineTotal).toBe(5.99)
+  })
+
+  it('a promo of 0 means no promo, not a free product', async () => {
+    const { fetch } = sequenceFetch([ok([kp('Kroger® Vitamin D Whole Milk Gallon', '1 gal', 3.19, { promo: 0 })])])
+    const r = await new KrogerClient('id', 'secret', fetch).findForRequest({ name: 'whole milk', quantity: 1, unit: 'gal' }, { locationIds: ['loc-1'] })
+    expect(r.found?.promoPrice).toBeNull()
+    expect(r.found?.cost.lineTotal).toBe(3.19)
+  })
+
+  it('when nothing matches: found is null and the closest product is reported with the reason', async () => {
+    const { fetch } = sequenceFetch([ok([kp('Mission Carb Balance Soft Taco Size Whole Wheat Flour Tortillas', '8 count', 5.49)])])
+    const r = await new KrogerClient('id', 'secret', fetch).findForRequest({ name: 'whole wheat bread', quantity: 1, unit: 'loaf' }, { locationIds: ['loc-1'] })
+    expect(r.found).toBeNull()
+    expect(r.closest?.name).toMatch(/Tortillas/)
+    expect(r.closest?.reason).toMatch(/bread/)
+    expect(r.considered).toBe(1)
+  })
+
+  it('says how many results Kroger has beyond the ones looked at', async () => {
+    const { fetch } = sequenceFetch([ok(eggs, 209)])
+    const r = await new KrogerClient('id', 'secret', fetch).findForRequest({ name: 'large eggs', quantity: 1, unit: 'dozen' }, { locationIds: ['loc-1'] })
+    expect(r.totalAvailable).toBe(209)
+  })
+
+  it('retries when Kroger answers 403 Access Denied (seen live, intermittent) and then succeeds', async () => {
+    const { fetch, productCalls } = sequenceFetch([denied, denied, ok(eggs)])
+    const r = await new KrogerClient('id', 'secret', fetch, undefined, 0).findForRequest({ name: 'large eggs', quantity: 1, unit: 'dozen' }, { locationIds: ['loc-1'] })
+    expect(r.found?.regularPrice).toBe(1.89)
+    expect(productCalls.length).toBe(3)
+    expect(r.errors).toEqual([])
+  })
+
+  it('reports the failure instead of "not carried" when Kroger keeps refusing', async () => {
+    const { fetch } = sequenceFetch([denied])
+    const r = await new KrogerClient('id', 'secret', fetch, undefined, 0).findForRequest({ name: 'large eggs', quantity: 1, unit: 'dozen' }, { locationIds: ['loc-1'] })
+    expect(r.found).toBeNull()
+    expect(r.errors[0]).toMatch(/HTTP 403/)
+    expect(r.errors[0]).toMatch(/Access Denied/)
+  })
+
+  it('a separate search query can be used while matching stays on the requested name', async () => {
+    const { fetch, productCalls } = sequenceFetch([ok([kp('Kroger® 100% Whole Wheat Bread', '16oz', 2.69), kp('Kroger® White Bread', '20 oz', 1.5)])])
+    const r = await new KrogerClient('id', 'secret', fetch).findForRequest({ name: 'whole wheat bread', quantity: 1, unit: 'loaf' }, { locationIds: ['loc-1'], query: 'bread' })
+    expect(new URL(productCalls[0]).searchParams.get('filter.term')).toBe('bread')
+    expect(r.found?.name).toBe('Kroger® 100% Whole Wheat Bread')
+  })
+})
+
+describe('KrogerClient.findNearbyLocations — failures are not "no stores"', () => {
+  it('throws with the status and body when the lookup is refused after retries', async () => {
+    const f = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/connect/oauth2/token')) return new Response(JSON.stringify(makeTokenResponse()), { status: 200 })
+      return new Response('<H1>Access Denied</H1>', { status: 403 })
+    }) as unknown as typeof fetch
+    await expect(new KrogerClient('id', 'secret', f, undefined, 0).findNearbyLocations(32.77, -96.79, 10)).rejects.toThrow(/HTTP 403.*Access Denied/s)
+  })
+  it('retries a refused lookup and returns the stores', async () => {
+    let n = 0
+    const f = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/connect/oauth2/token')) return new Response(JSON.stringify(makeTokenResponse()), { status: 200 })
+      n++
+      if (n < 2) return new Response('<H1>Access Denied</H1>', { status: 403 })
+      return new Response(JSON.stringify({ data: [{ locationId: '03500529', name: 'Kroger Fresh Fare - Capitol Ave', address: { addressLine1: '4241 Capitol Ave', city: 'Dallas', state: 'TX', zipCode: '75204' }, geolocation: { latitude: 32.8065, longitude: -96.789 } }] }), { status: 200 })
+    }) as unknown as typeof fetch
+    const locs = await new KrogerClient('id', 'secret', f, undefined, 0).findNearbyLocations(32.77, -96.79, 10)
+    expect(locs[0].locationId).toBe('03500529')
+  })
+})

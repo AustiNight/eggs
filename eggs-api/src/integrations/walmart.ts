@@ -13,7 +13,8 @@
 // The signed window is 180 seconds — we re-sign every request (no token caching).
 
 import type { WalmartLocation, WalmartProduct } from '../types/index.js'
-import type { StoreAdapter, StoreSearchInput, StoreSearchResult } from './StoreAdapter.js'
+import type { StoreAdapter, StoreSearchInput, StoreSearchResult, StoreFindResult } from './StoreAdapter.js'
+import { chooseBest, type ItemRequest } from '../lib/product-match.js'
 import { matchesBrand } from '../lib/brands.js'
 import { parseSize, BASE_DIMENSION } from '../lib/units.js'
 import { stripUnitNoise } from '../lib/queryStrip.js'
@@ -316,6 +317,85 @@ export class WalmartClient implements StoreAdapter {
       promoPrice: promo,
       productUrl,
       size: best.size ?? ''
+    }
+  }
+
+  /**
+   * Find the requested item (name + amount) at Walmart.
+   *
+   * Looks at up to 25 results (the Affiliate API's per-request maximum), keeps
+   * the ones whose name is the requested product, and picks the one that costs
+   * least for the requested amount. The price is salePrice — what Walmart
+   * sells it for. msrp is only a list price: it is kept as the "was" price
+   * when higher, and never shown as the price to pay.
+   *
+   * Returns found: null with the closest product when nothing matches, and
+   * errors[] when Walmart refused the request.
+   */
+  async findForRequest(
+    request: ItemRequest,
+    opts: { zipCode?: string; query?: string },
+  ): Promise<StoreFindResult> {
+    const query = (opts.query ?? request.name).trim()
+    let page: WalmartSearchPage
+    try {
+      page = await this.searchProductsStrict(query, { numItems: WALMART_MAX_PAGE_SIZE, zipCode: opts.zipCode })
+    } catch (err) {
+      return {
+        found: null, considered: 0, matchedCount: 0,
+        errors: [`Walmart product search for "${query}" failed: ${err instanceof Error ? err.message : String(err)}`],
+      }
+    }
+    type Raw = WalmartProduct & { stock?: string }
+    const usable = (page.items as Raw[]).filter(item => {
+      const price = item.salePrice ?? item.msrp
+      return typeof price === 'number' && price > 0 && !!(item.productTrackingUrl || item.productUrl)
+    })
+    const choice = chooseBest(
+      request,
+      usable.map(item => ({
+        title: item.name ?? '',
+        price: (item.salePrice ?? item.msrp) as number,
+        sizeText: item.size ?? '',
+        unavailable: item.stock === 'Not available',
+        ref: item,
+      })),
+      { banner: 'Walmart' },
+    )
+    const base = {
+      considered: choice.considered,
+      matchedCount: choice.matched.length,
+      ...(page.totalResults !== undefined ? { totalAvailable: page.totalResults } : {}),
+      errors: [] as string[],
+    }
+    if (!choice.chosen) {
+      const c = choice.closest
+      return {
+        found: null,
+        ...base,
+        ...(c ? { closest: { name: c.candidate.title, price: c.candidate.price, sizeText: c.candidate.sizeText ?? '', reason: c.match.reason, productUrl: (c.candidate.ref.productTrackingUrl || c.candidate.ref.productUrl) } } : {}),
+      }
+    }
+    const e = choice.chosen
+    const item = e.candidate.ref
+    const price = e.candidate.price
+    const wasHigher = typeof item.msrp === 'number' && item.msrp > price
+    return {
+      found: {
+        sku: String(item.itemId),
+        name: item.name ?? request.name,
+        brand: item.brandName ?? '',
+        regularPrice: wasHigher ? (item.msrp as number) : price,
+        promoPrice: wasHigher ? price : null,
+        productUrl: (item.productTrackingUrl || item.productUrl)!,
+        size: item.size ?? '',
+        pricedSize: e.pricedSize,
+        cost: e.cost,
+        matchReason: e.match.reason,
+        variants: e.match.variants,
+        ...(e.candidate.unavailable ? { unavailable: true } : {}),
+      },
+      ...base,
     }
   }
 

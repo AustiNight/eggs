@@ -1,10 +1,17 @@
 import type { KrogerProduct, KrogerLocation } from '../types/index.js'
-import type { StoreAdapter, StoreSearchInput, StoreSearchResult } from './StoreAdapter.js'
+import type { StoreAdapter, StoreSearchInput, StoreSearchResult, StoreFindResult } from './StoreAdapter.js'
+import { chooseBest, type ItemRequest } from '../lib/product-match.js'
 import { matchesBrand } from '../lib/brands.js'
 import { parseSize, BASE_DIMENSION } from '../lib/units.js'
 import { stripUnitNoise } from '../lib/queryStrip.js'
 
 const KROGER_BASE = 'https://api.kroger.com/v1'
+
+/** Kroger product as the API returns it (fields this client reads). */
+type KrogerRawProduct = KrogerProduct & {
+  productPageURI?: string
+  items?: Array<KrogerProduct['items'][number] & { inventory?: { stockLevel?: string } }>
+}
 
 const TOKEN_KV_KEY = 'kroger:token'
 const LOCATIONS_TTL_SECONDS = 300
@@ -22,8 +29,30 @@ export class KrogerClient implements StoreAdapter {
     private fetchImpl: typeof fetch = (input, init) => fetch(input, init),
     /** Optional KV namespace for cross-invocation token + locations caching.
      *  Skipping it falls back to per-instance in-memory token caching only. */
-    private kv?: KVNamespace
+    private kv?: KVNamespace,
+    /** Pause between retries of a refused request (ms). Tests pass 0. */
+    private retryDelayMs = 400
   ) {}
+
+  /**
+   * GET with retries. Kroger's edge (Akamai) intermittently answers 403
+   * "Access Denied" to Worker requests (seen live 2026-12-11: about 1 in 3),
+   * and can answer 429/5xx. Up to 4 attempts; the last response is returned
+   * either way so the caller can report its real status and body.
+   */
+  private async getWithRetry(url: string, token: string): Promise<Response> {
+    const ATTEMPTS = 4
+    let res!: Response
+    for (let i = 0; i < ATTEMPTS; i++) {
+      res = await this.fetchImpl(url, { headers: { Authorization: `Bearer ${token}` } })
+      if (res.ok || !(res.status === 403 || res.status === 429 || res.status >= 500)) return res
+      if (i < ATTEMPTS - 1) {
+        console.warn('[kroger] HTTP', res.status, '— retrying', i + 1, 'of', ATTEMPTS - 1)
+        if (this.retryDelayMs > 0) await new Promise(r => setTimeout(r, this.retryDelayMs * (i + 1)))
+      }
+    }
+    return res
+  }
 
   private async getToken(): Promise<string> {
     if (this.accessToken && Date.now() < this.tokenExpiry) {
@@ -114,10 +143,12 @@ export class KrogerClient implements StoreAdapter {
       'filter.radiusInMiles': String(cappedRadius),
       'filter.limit': '5'
     })
-    const res = await this.fetchImpl(`${KROGER_BASE}/locations?${params}`, {
-      headers: { Authorization: `Bearer ${token}` }
-    })
-    if (!res.ok) return []
+    const res = await this.getWithRetry(`${KROGER_BASE}/locations?${params}`, token)
+    if (!res.ok) {
+      // A refused lookup is not "no Kroger nearby" — say what happened.
+      const body = await res.text().catch(() => '<unreadable>')
+      throw new Error(`Kroger store lookup HTTP ${res.status}: ${body.replace(/\s+/g, ' ').trim()}`)
+    }
     const data = await res.json() as { data?: KrogerLocation[] }
     const locations = data.data ?? []
 
@@ -231,6 +262,120 @@ export class KrogerClient implements StoreAdapter {
       productUrl: `https://www.kroger.com/p/${priced.description.toLowerCase().replace(/\s+/g, '-')}/${priced.productId}`,
       size: item.size,
       matchedLocationId: best.locationId
+    }
+  }
+
+  /**
+   * Find the requested item (name + amount) at the given locations.
+   *
+   * Looks at up to 50 results (Kroger's per-request maximum), keeps the ones
+   * whose name is the requested product, and picks the one that costs least
+   * for the requested amount. Returns found: null with the closest product
+   * when nothing matches, and errors[] when Kroger refused the request — a
+   * refusal is never reported as "not carried".
+   */
+  async findForRequest(
+    request: ItemRequest,
+    opts: { locationIds: string[]; query?: string },
+  ): Promise<StoreFindResult> {
+    const errors: string[] = []
+    const query = (opts.query ?? request.name).trim()
+    let token: string
+    try {
+      token = await this.getToken()
+    } catch (err) {
+      return { found: null, considered: 0, matchedCount: 0, errors: [err instanceof Error ? err.message : String(err)] }
+    }
+
+    let products: KrogerRawProduct[] = []
+    let totalAvailable: number | undefined
+    let locationId = opts.locationIds[0]
+    for (const loc of opts.locationIds) {
+      const params = new URLSearchParams({ 'filter.term': query, 'filter.locationId': loc, 'filter.limit': '50' })
+      let res: Response
+      try {
+        res = await this.getWithRetry(`${KROGER_BASE}/products?${params}`, token)
+      } catch (err) {
+        errors.push(`Kroger product search for "${query}" failed: ${err instanceof Error ? err.message : String(err)}`)
+        continue
+      }
+      if (!res.ok) {
+        const body = await res.text().catch(() => '<unreadable>')
+        errors.push(`Kroger product search for "${query}" HTTP ${res.status}: ${body.replace(/\s+/g, ' ').trim()}`)
+        continue
+      }
+      const data = await res.json() as { data?: KrogerRawProduct[]; meta?: { pagination?: { total?: number } } }
+      const priced = (data.data ?? []).filter(p => (p.items?.[0]?.price?.regular ?? 0) > 0)
+      if (priced.length > 0) {
+        products = priced
+        totalAvailable = data.meta?.pagination?.total
+        locationId = loc
+        break
+      }
+    }
+    if (products.length === 0) {
+      // Every location answered and had nothing priced → genuinely nothing; else keep the errors.
+      return { found: null, considered: 0, matchedCount: 0, errors }
+    }
+
+    const choice = chooseBest(
+      request,
+      products.map(p => {
+        const item = p.items![0]!
+        const regular = item.price!.regular
+        const promo = item.price!.promo
+        const hasPromo = typeof promo === 'number' && promo > 0 && promo < regular
+        return {
+          title: p.description,
+          price: hasPromo ? promo : regular,
+          sizeText: item.size,
+          unavailable: item.inventory?.stockLevel === 'TEMPORARILY_OUT_OF_STOCK',
+          ref: { p, regular, promo: hasPromo ? promo : null },
+        }
+      }),
+      { banner: 'Kroger' },
+    )
+
+    const urlOf = (p: KrogerRawProduct) =>
+      p.productPageURI
+        ? `https://www.kroger.com${p.productPageURI}`
+        : `https://www.kroger.com/p/${encodeURIComponent(p.description.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''))}/${p.productId}`
+
+    const base = {
+      considered: choice.considered,
+      matchedCount: choice.matched.length,
+      ...(totalAvailable !== undefined ? { totalAvailable } : {}),
+      // The store answered with products, so earlier per-location errors did not hide anything.
+      errors: [],
+    }
+    if (!choice.chosen) {
+      const c = choice.closest
+      return {
+        found: null,
+        ...base,
+        ...(c ? { closest: { name: c.candidate.title, price: c.candidate.price, sizeText: c.candidate.sizeText ?? '', reason: c.match.reason, productUrl: urlOf(c.candidate.ref.p) } } : {}),
+      }
+    }
+    const e = choice.chosen
+    const { p, regular, promo } = e.candidate.ref
+    const item = p.items![0]!
+    return {
+      found: {
+        sku: item.itemId,
+        name: p.description,
+        brand: p.brand,
+        regularPrice: regular,
+        promoPrice: promo,
+        productUrl: urlOf(p),
+        size: item.size,
+        matchedLocationId: locationId,
+        pricedSize: e.pricedSize,
+        cost: e.cost,
+        matchReason: e.match.reason,
+        variants: e.match.variants,
+        ...(e.candidate.unavailable ? { unavailable: true } : {}),
+      },
+      ...base,
     }
   }
 

@@ -225,3 +225,101 @@ describe('WalmartClient.getPriceForIngredient — legacy shim', () => {
     expect(calledUrl.searchParams.get('zipCode')).toBe('12345')
   })
 })
+
+// ─── Accuracy batch 2026-12: findForRequest ──────────────────────────────────
+
+function wp(name: string, size: string, salePrice: number, extra: { msrp?: number; stock?: string; itemId?: number } = {}) {
+  return {
+    itemId: extra.itemId ?? Math.floor(Math.random() * 1e9),
+    name,
+    brandName: 'Great Value',
+    salePrice,
+    ...(extra.msrp !== undefined ? { msrp: extra.msrp } : {}),
+    productTrackingUrl: 'https://goto.walmart.com/c/1/2/3?u=https%3A%2F%2Fwww.walmart.com%2Fip%2F1',
+    size,
+    stock: extra.stock ?? 'Available',
+  }
+}
+
+function walmartWith(items: unknown[] | (() => Response)): { client: WalmartClient; calls: URL[] } {
+  const calls: URL[] = []
+  const f = vi.fn(async (input: RequestInfo | URL) => {
+    calls.push(new URL(String(input)))
+    if (typeof items === 'function') return items()
+    return new Response(JSON.stringify({ items, totalResults: items.length }), { status: 200 })
+  }) as unknown as typeof fetch
+  const client = new WalmartClient('cid', '1', 'pem', 'pub', undefined, f)
+  vi.spyOn(client, 'signHeaders').mockResolvedValue({})
+  return { client, calls }
+}
+
+describe('WalmartClient.findForRequest — pick by match and requested amount', () => {
+  it('the price is what Walmart sells it for (salePrice), not the list price (live: milk showed $3.30, sold at $3.62)', async () => {
+    const { client } = walmartWith([wp('Great Value Whole Vitamin D Milk, Gallon', '128 fl oz', 3.62, { msrp: 3.3 })])
+    const r = await client.findForRequest({ name: 'whole milk', quantity: 1, unit: 'gal' }, { zipCode: '75201' })
+    expect(r.found?.cost.lineTotal).toBe(3.62)
+    expect(r.found?.regularPrice).toBe(3.62)
+    expect(r.found?.promoPrice).toBeNull()
+  })
+
+  it('a list price above the selling price is kept as the "was" price', async () => {
+    const { client } = walmartWith([wp("Nature's Own 100% Whole Wheat Bread, 20 oz Loaf", '20 oz', 3.76, { msrp: 10.99 })])
+    const r = await client.findForRequest({ name: 'whole wheat bread', quantity: 1, unit: 'loaf' }, {})
+    expect(r.found?.regularPrice).toBe(10.99)
+    expect(r.found?.promoPrice).toBe(3.76)
+    expect(r.found?.cost.lineTotal).toBe(3.76)
+  })
+
+  it('80/20 beef request returns 80/20 beef, not the 93/7 listed first; the ratio stays in the query', async () => {
+    const { client, calls } = walmartWith([
+      wp('All Natural* 93% Lean/7% Fat Lean Ground Beef, 1 lb Tray', '1 lbs', 7.97),
+      wp('All Natural* 80% Lean/20% Fat Ground Beef Chuck, 1 lb Tray', '1 lbs', 6.93),
+    ])
+    const r = await client.findForRequest({ name: 'ground beef 80/20', quantity: 1, unit: 'lb' }, {})
+    expect(r.found?.name).toMatch(/80% Lean/)
+    expect(calls[0].searchParams.get('query')).toBe('ground beef 80/20')
+    expect(calls[0].searchParams.get('numItems')).toBe('25')
+  })
+
+  it('reads the egg count from the title when the size field is "12 Large" (was guessed as 50 g)', async () => {
+    const { client } = walmartWith([wp('Great Value Cage-Free Large White Eggs, 12 Count', '12 Large', 1.97)])
+    const r = await client.findForRequest({ name: 'large eggs', quantity: 1, unit: 'dozen' }, {})
+    expect(r.found?.pricedSize).toEqual({ quantity: 12, unit: 'each' })
+    expect(r.found?.size).toBe('12 Large')
+  })
+
+  it('bananas sold each for a per-pound request: about 4 bananas, labelled as an estimate', async () => {
+    const { client } = walmartWith([wp('Fresh Banana, Each', '1', 0.2, { msrp: 0.75 })])
+    const r = await client.findForRequest({ name: 'bananas', quantity: 1, unit: 'lb' }, {})
+    expect(r.found?.cost.lineTotal).toBe(0.8)
+    expect(r.found?.cost.approximate).toBe(true)
+  })
+
+  it('prefers an available product; flags the only match when Walmart says it is not available', async () => {
+    const { client } = walmartWith([
+      wp('Sara Lee 100% Whole Wheat Bread, 20 oz', '20 oz Bag', 1.57, { stock: 'Not available' }),
+      wp('Great Value 100% Whole Wheat Bread 20oz WHSE', '20 oz', 2.02),
+    ])
+    const r = await client.findForRequest({ name: 'whole wheat bread', quantity: 1, unit: 'loaf' }, {})
+    expect(r.found?.name).toMatch(/Great Value/)
+    const only = walmartWith([wp('Sara Lee 100% Whole Wheat Bread, 20 oz', '20 oz Bag', 1.57, { stock: 'Not available' })])
+    const r2 = await only.client.findForRequest({ name: 'whole wheat bread', quantity: 1, unit: 'loaf' }, {})
+    expect(r2.found?.unavailable).toBe(true)
+  })
+
+  it('nothing matching → found null, closest product and reason reported', async () => {
+    const { client } = walmartWith([wp('Great Value Sliced Bananas, 16 oz Bag', '16 oz', 2.47)])
+    const r = await client.findForRequest({ name: 'bananas', quantity: 1, unit: 'lb' }, {})
+    expect(r.found).toBeNull()
+    expect(r.closest?.name).toMatch(/Sliced Bananas/)
+    expect(r.closest?.reason).toMatch(/sliced/)
+  })
+
+  it('an upstream failure is reported with status and body, not as "no results"', async () => {
+    const { client } = walmartWith(() => new Response('{"error":"rate limited"}', { status: 429 }))
+    const r = await client.findForRequest({ name: 'bananas', quantity: 1, unit: 'lb' }, {})
+    expect(r.found).toBeNull()
+    expect(r.errors[0]).toMatch(/429/)
+    expect(r.errors[0]).toMatch(/rate limited/)
+  })
+})
