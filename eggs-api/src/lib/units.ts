@@ -116,6 +116,8 @@ const UNIT_ALIASES: Record<string, CanonicalUnit> = {
   each: 'each', ea: 'each', unit: 'each', units: 'each', ct: 'each', count: 'each',
   // dozen
   dozen: 'dozen', doz: 'dozen', dz: 'dozen',
+  // gallons as some retailers write them
+  gl: 'gal',
   // produce/culinary
   bunch: 'bunch', head: 'head', clove: 'clove', cloves: 'clove', pinch: 'pinch',
 }
@@ -207,5 +209,119 @@ export function parseSize(raw: string): { quantity: number; unit: CanonicalUnit 
     if (unit) return { quantity: qty, unit }
   }
 
-  return null
+  // ── Real store strings: "1/2 gal", "16oz", "12 ct / 24 oz", "20 oz Bag" ───
+  // First "<number> <unit>" stated anywhere in the string. Numbers with no unit
+  // ("1", "12 Large") and bare words are NOT sizes here — never a guess.
+  return parseSizes(raw, { bareWords: false })[0] ?? null
+}
+
+/** Unit words that state a size on their own in a product title ("…Milk, Gallon"). */
+const BARE_SIZE_WORDS: Array<{ re: RegExp; size: { quantity: number; unit: CanonicalUnit } }> = [
+  { re: /\bhalf[\s-]+gallon\b/g, size: { quantity: 0.5, unit: 'gal' } },
+  { re: /\bgallon\b/g, size: { quantity: 1, unit: 'gal' } },
+  { re: /\bquart\b/g, size: { quantity: 1, unit: 'qt' } },
+  { re: /\bpint\b/g, size: { quantity: 1, unit: 'pt' } },
+  { re: /\bdozen\b/g, size: { quantity: 12, unit: 'each' } },
+  { re: /\beach\b/g, size: { quantity: 1, unit: 'each' } },
+  { re: /\bbunch\b/g, size: { quantity: 1, unit: 'bunch' } },
+]
+
+/**
+ * Every package size stated in a piece of text (a store's size field or a
+ * product title), in the order written. "12 ct / 24 oz" gives both; a title
+ * like "Whole Milk, Gallon, 128 fl oz" gives 1 gal and 128 fl oz.
+ *
+ * Not sizes: ratios ("80/20"), percentages ("100%"), prices ("$4.29"), ranges
+ * ("5-7 Bananas"), numbers with no unit ("12 Large"), dimensions ("4.0 x 5.3 in").
+ * Returns [] when the text states no size.
+ */
+export function parseSizes(
+  text: string,
+  opts: { bareWords?: boolean } = {},
+): Array<{ quantity: number; unit: CanonicalUnit }> {
+  const bareWords = opts.bareWords ?? true
+  const s = text
+    .toLowerCase()
+    .replace(/fl\.?\s*oz\.?/g, 'fl_oz')
+    .replace(/fluid\s+ounces?/g, 'fl_oz')
+    .replace(/\bgl\b/g, 'gal')
+  const found: Array<{ at: number; end: number; size: { quantity: number; unit: CanonicalUnit } }> = []
+
+  const numeric = /(\d+\/\d+|\d+(?:\.\d+)?)\s*-?\s*([a-z_]+)/g
+  for (const m of s.matchAll(numeric)) {
+    const at = m.index ?? 0
+    const before = s[at - 1] ?? ''
+    // part of a price, a ratio, a decimal or a range — not a size
+    if (before === '$' || before === '/' || before === '.' || before === '-' || /\d/.test(before)) continue
+    const unit = UNIT_ALIASES[m[2]]
+    if (!unit) continue
+    let quantity: number
+    if (m[1].includes('/')) {
+      const [n, d] = m[1].split('/').map(Number)
+      if (!d || n >= d) continue // "80/20" style ratios are not fractions of a unit
+      quantity = n / d
+    } else {
+      quantity = parseFloat(m[1])
+    }
+    if (!(quantity > 0)) continue
+    found.push({ at, end: at + m[0].length, size: { quantity, unit } })
+  }
+
+  if (bareWords) {
+    for (const { re, size } of BARE_SIZE_WORDS) {
+      for (const m of s.matchAll(re)) {
+        const at = m.index ?? 0
+        const end = at + m[0].length
+        if (found.some(f => at < f.end && end > f.at)) continue // already read with its number
+        found.push({ at, end, size })
+      }
+    }
+  }
+
+  found.sort((a, b) => a.at - b.at)
+  const out: Array<{ quantity: number; unit: CanonicalUnit }> = []
+  for (const f of found) {
+    if (!out.some(o => o.quantity === f.size.quantity && o.unit === f.size.unit)) out.push({ ...f.size })
+  }
+  return out
+}
+
+/** Base dimension of a free-text unit ("lbs", "dozen"), or null if it is not a real unit ("loaf"). */
+export function unitDimension(unit: string): 'g' | 'ml' | 'count' | null {
+  const canonical = UNIT_ALIASES[unit.trim().toLowerCase()]
+  return canonical ? BASE_DIMENSION[canonical] : null
+}
+
+/** Free-text unit → CanonicalUnit, or null when it is not a real unit ("loaf"). */
+export function canonicalUnit(unit: string): CanonicalUnit | null {
+  return UNIT_ALIASES[unit.trim().toLowerCase()] ?? null
+}
+
+/**
+ * The package size to compare against what the shopper asked for.
+ *
+ * Reads the store's size field and the product title. A size in the same
+ * dimension as the requested unit (weight / volume / count) is preferred:
+ *   - "12 ct / 24 oz" for a dozen-eggs request → 12 each
+ *   - "8 ct / 30.4 ounce" for a 1 lb request   → 30.4 oz
+ *   - "3 ct / 1 lb" with a title saying "3 LB"  → 3 lb (the title states the total)
+ * Falls back to the first size stated anywhere. Null when none is stated.
+ */
+export function pickPackageSize(
+  sizeText: string,
+  title: string,
+  requestedUnit: string,
+): { quantity: number; unit: CanonicalUnit } | null {
+  const fromSize = parseSizes(sizeText)
+  const fromTitle = parseSizes(title)
+  const dim = unitDimension(requestedUnit)
+  if (dim) {
+    const s = fromSize.filter(x => BASE_DIMENSION[x.unit] === dim)
+    const t = fromTitle.filter(x => BASE_DIMENSION[x.unit] === dim)
+    const multiPack = /\d\s*(ct|count|pk|pack)\s*\/\s*\d/i.test(sizeText)
+    if (multiPack && t.length) return t[0]
+    if (s.length) return s[0]
+    if (t.length) return t[0]
+  }
+  return fromSize[0] ?? fromTitle[0] ?? null
 }
