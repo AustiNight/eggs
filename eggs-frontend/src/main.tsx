@@ -1,7 +1,6 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import { ClerkProvider } from '@clerk/clerk-react'
-import App from './App'
+import Root from './Root'
 
 const PUBLISHABLE_KEY = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY
 if (!PUBLISHABLE_KEY) {
@@ -11,8 +10,6 @@ if (!PUBLISHABLE_KEY) {
 const root = document.getElementById('root')!
 ReactDOM.createRoot(root).render(
   <React.StrictMode>
-    <ClerkProvider publishableKey={PUBLISHABLE_KEY ?? ''} afterSignOutUrl="/sign-in">
-      <App />
-    </ClerkProvider>
+    <Root publishableKey={PUBLISHABLE_KEY ?? ''} />
   </React.StrictMode>
 )
