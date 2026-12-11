@@ -182,7 +182,8 @@ clarify.post('/', requireAuth, rateLimit, async (c) => {
 
       if (result.kind === 'ask_clarification') {
         clarifications.push({
-          itemId: result.request.itemId,
+          // The list line's own id — the answer is sent back under this key.
+          itemId: ingredient.id,
           originalName: ingredient.name,
           question: result.request.question,
           options: result.request.options,

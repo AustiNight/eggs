@@ -496,3 +496,14 @@ describe('needsPreSearch', () => {
     expect(needsPreSearch('chicken breast')).toBe(true)
   })
 })
+
+describe('resolveItem — clarification is keyed by the caller\'s item id', () => {
+  it('ignores the item id the model invents (answers under it never reached the list item)', async () => {
+    const result = await resolveItem(
+      { id: 'c3f1-list-line-id', rawText: 'whole wheat bread', priorTrace: [] },
+      makeDeps(makeAskProvider('whole_wheat_bread_001')),
+    )
+    expect(result.kind).toBe('ask_clarification')
+    if (result.kind === 'ask_clarification') expect(result.request.itemId).toBe('c3f1-list-line-id')
+  })
+})

@@ -346,7 +346,10 @@ export async function resolveItem(
     return {
       kind: 'ask_clarification',
       request: {
-        itemId: raw.itemId ?? id,
+        // Always the caller's id for this list line. The model's own itemId is a
+        // label it makes up ("whole_wheat_bread_001"); answers keyed by it never
+        // reached the list item (live 2026-12-11).
+        itemId: id,
         question: raw.question ?? 'Could you clarify this item?',
         options: Array.isArray(raw.options) ? raw.options : [],
       },
