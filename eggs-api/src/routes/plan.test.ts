@@ -3,7 +3,7 @@
  *
  * Verifies that when a request body contains `resolvedClarifications`, the
  * composed search query (baseName + selectedOptions via buildSearchQuery) is
- * the value actually passed to KrogerClient.getPriceForIngredient — i.e. the
+ * the search query actually passed to KrogerClient.findForRequest — i.e. the
  * wiring in plan.ts:454-461 is exercised end-to-end through the route handler.
  *
  * Also verifies P3.1: response.meta.diagnostics is populated with the correct
@@ -18,15 +18,15 @@ import type { HonoEnv, ShoppingPlan, PlanDiagnostics } from '../types/index.js'
 
 vi.mock('../db/client.js', () => ({ getSupabase: vi.fn() }))
 vi.mock('../integrations/kroger.js', () => {
-  const mockGetPriceForIngredient = vi.fn()
+  const mockFindForRequest = vi.fn()
   const mockFindNearbyLocations = vi.fn()
   function KrogerClient() {
     return {
       findNearbyLocations: mockFindNearbyLocations,
-      getPriceForIngredient: mockGetPriceForIngredient,
+      findForRequest: mockFindForRequest,
     }
   }
-  return { KrogerClient, mockGetPriceForIngredient, mockFindNearbyLocations }
+  return { KrogerClient, mockFindForRequest, mockFindNearbyLocations }
 })
 vi.mock('../providers/index.js', () => ({
   getProvider: vi.fn(() => ({
@@ -43,9 +43,9 @@ import plan, { computeLineTotal } from './plan.js'
 
 const mockGetSupabase = vi.mocked(getSupabase)
 // Reach into the mock module for the inner spy references
-const { mockGetPriceForIngredient, mockFindNearbyLocations } =
+const { mockFindForRequest, mockFindNearbyLocations } =
   krogerMod as typeof krogerMod & {
-    mockGetPriceForIngredient: ReturnType<typeof vi.fn>
+    mockFindForRequest: ReturnType<typeof vi.fn>
     mockFindNearbyLocations: ReturnType<typeof vi.fn>
   }
 
@@ -155,6 +155,20 @@ function mockDb() {
   } as unknown as ReturnType<typeof getSupabase>)
 }
 
+/** Wrap a product in the shape KrogerClient.findForRequest returns. */
+function found(hit: { sku: string; name: string; brand: string; regularPrice: number; promoPrice: number | null; productUrl: string; size: string }, sizeQty: number, sizeUnit: 'lb' | 'gal') {
+  return {
+    found: {
+      ...hit,
+      pricedSize: { quantity: sizeQty, unit: sizeUnit },
+      cost: { lineTotal: hit.promoPrice ?? hit.regularPrice, packages: 1, comparable: true, overbuy: false, approximate: false },
+      matchReason: 'Matches.',
+      variants: [],
+    },
+    considered: 1, matchedCount: 1, errors: [],
+  }
+}
+
 /** A fake Kroger location returned by findNearbyLocations. */
 const FAKE_KROGER_LOCATION = {
   locationId: 'loc-1',
@@ -175,14 +189,14 @@ afterEach(() => {
 })
 
 describe('/api/price-plan — structured clarifications reach KrogerClient', () => {
-  it('passes the buildSearchQuery-composed name to getPriceForIngredient when resolvedClarifications is present', async () => {
+  it('passes the buildSearchQuery-composed words to findForRequest when resolvedClarifications is present', async () => {
     mockDb()
 
     // Kroger returns one nearby location
     mockFindNearbyLocations.mockResolvedValue([FAKE_KROGER_LOCATION])
 
     // getPriceForIngredient returns a real-priced match for whatever query arrives
-    mockGetPriceForIngredient.mockResolvedValue({
+    mockFindForRequest.mockResolvedValue(found({
       sku: 'sku-001',
       name: 'Kroger Boneless Skinless Chicken Thighs',
       brand: 'Kroger',
@@ -190,7 +204,7 @@ describe('/api/price-plan — structured clarifications reach KrogerClient', () 
       promoPrice: null,
       productUrl: 'https://kroger.com/p/chicken-thighs',
       size: '2 lb',
-    })
+    }, 2, 'lb'))
 
     const body = {
       ingredients: [
@@ -233,9 +247,13 @@ describe('/api/price-plan — structured clarifications reach KrogerClient', () 
 
     // The key assertion: getPriceForIngredient must have been called with the
     // composed query — not with the raw ingredient name 'chicken thighs'.
-    expect(mockGetPriceForIngredient).toHaveBeenCalled()
-    const firstCallQuery = mockGetPriceForIngredient.mock.calls[0][0] as string
-    expect(firstCallQuery).toBe('boneless skinless chicken thighs')
+    expect(mockFindForRequest).toHaveBeenCalled()
+    const [request, opts] = mockFindForRequest.mock.calls[0] as [{ name: string; preferred?: string[]; quantity: number; unit: string }, { query?: string; locationIds: string[] }]
+    // Search words carry the answers…
+    expect(opts.query).toBe('boneless skinless chicken thighs')
+    // …while what a product must BE is the base name, with the answers as preferences.
+    expect(request).toMatchObject({ name: 'chicken thighs', preferred: ['Boneless', 'Skinless'], quantity: 2, unit: 'lb' })
+    expect(opts.locationIds).toEqual(['loc-1'])
   })
 })
 
@@ -296,8 +314,8 @@ describe('/api/price-plan — P3.1 diagnostics shape', () => {
     mockDb()
 
     mockFindNearbyLocations.mockResolvedValue([FAKE_KROGER_LOCATION])
-    mockGetPriceForIngredient
-      .mockResolvedValueOnce({
+    mockFindForRequest
+      .mockResolvedValueOnce(found({
         sku: 'sku-001',
         name: 'Kroger Chicken Thighs',
         brand: 'Kroger',
@@ -305,8 +323,8 @@ describe('/api/price-plan — P3.1 diagnostics shape', () => {
         promoPrice: null,
         productUrl: 'https://kroger.com/p/chicken-thighs',
         size: '2 lb',
-      })
-      .mockResolvedValueOnce({
+      }, 2, 'lb'))
+      .mockResolvedValueOnce(found({
         sku: 'sku-002',
         name: 'Kroger Whole Milk',
         brand: 'Kroger',
@@ -314,7 +332,7 @@ describe('/api/price-plan — P3.1 diagnostics shape', () => {
         promoPrice: null,
         productUrl: 'https://kroger.com/p/whole-milk',
         size: '1 gal',
-      })
+      }, 1, 'gal'))
 
     const body = {
       ingredients: [
@@ -432,7 +450,7 @@ describe('/api/price-plan — failed sources carry their reason', () => {
   it('web research upstream error text reaches diagnostics, sourceErrors and the shortfall notice', async () => {
     mockDb()
     mockFindNearbyLocations.mockResolvedValue([FAKE_KROGER_LOCATION])
-    mockGetPriceForIngredient.mockResolvedValue(krogerHit)
+    mockFindForRequest.mockResolvedValue(found(krogerHit, 2, 'lb'))
     const upstream = 'Anthropic API error 400: {"type":"error","error":{"type":"invalid_request_error","message":"web search is not enabled"}}'
     vi.mocked(getProvider).mockReturnValueOnce({
       complete: vi.fn()
@@ -454,7 +472,7 @@ describe('/api/price-plan — failed sources carry their reason', () => {
   it('a research turn that ends with almost no text reports its stop reason and the text', async () => {
     mockDb()
     mockFindNearbyLocations.mockResolvedValue([FAKE_KROGER_LOCATION])
-    mockGetPriceForIngredient.mockResolvedValue(krogerHit)
+    mockFindForRequest.mockResolvedValue(found(krogerHit, 2, 'lb'))
     vi.mocked(getProvider).mockReturnValueOnce({
       complete: vi.fn().mockResolvedValue({ content: 'Let me search.', stopReason: 'pause_turn', citations: [] }),
     } as unknown as ReturnType<typeof getProvider>)
@@ -478,7 +496,7 @@ describe('/api/price-plan — failed sources carry their reason', () => {
   it('sourceErrors is empty when every configured source ran', async () => {
     mockDb()
     mockFindNearbyLocations.mockResolvedValue([FAKE_KROGER_LOCATION])
-    mockGetPriceForIngredient.mockResolvedValue(krogerHit)
+    mockFindForRequest.mockResolvedValue(found(krogerHit, 2, 'lb'))
     const research = 'Store: Tom Thumb\n' + '- ing-1 | Chicken Thighs | $4.99 | https://tomthumb.com/p/1 | FETCHED:no\n'.repeat(3)
     vi.mocked(getProvider).mockReturnValueOnce({
       complete: vi.fn()
@@ -499,7 +517,7 @@ describe('/api/price-plan — failed sources carry their reason', () => {
   it('reports a research step that ran no web searches and opened no pages', async () => {
     mockDb()
     mockFindNearbyLocations.mockResolvedValue([FAKE_KROGER_LOCATION])
-    mockGetPriceForIngredient.mockResolvedValue(krogerHit)
+    mockFindForRequest.mockResolvedValue(found(krogerHit, 2, 'lb'))
     const text = 'I need to clarify the scope before proceeding. '.repeat(5)
     vi.mocked(getProvider).mockReturnValueOnce({
       complete: vi.fn()
@@ -515,5 +533,166 @@ describe('/api/price-plan — failed sources carry their reason', () => {
       source: 'web_research',
       message: 'The web research step ran no web searches and opened no pages (stop_reason=end_turn), so it checked no other stores.',
     }])
+  })
+})
+
+// ─── Accuracy batch 2026-12: what the plan says about its own prices ─────────
+
+describe('/api/price-plan — truth of other-store prices, totals and notices', () => {
+  const ingredientsBody = [
+    { id: 'ing-1', name: 'whole wheat bread', quantity: 1, unit: 'loaf', category: 'bakery', sources: [] },
+    { id: 'ing-2', name: 'whole milk', quantity: 1, unit: 'gallon', category: 'dairy', sources: [] },
+  ]
+  const bodyFor = (maxStores: number) => ({
+    ingredients: ingredientsBody,
+    location: { lat: 32.7767, lng: -96.797 },
+    settings: { radiusMiles: 10, maxStores, includeDelivery: false, avoidStores: [], avoidBrands: [] },
+  })
+  const KROGER_LOC = { ...FAKE_KROGER_LOCATION, geolocation: { latitude: 32.8065, longitude: -96.789 } }
+  const krogerFind = (request: { name: string }) => request.name === 'whole milk'
+    ? Promise.resolve(found({ sku: 'k-milk', name: 'Kroger® Vitamin D Whole Milk Gallon', brand: 'Kroger', regularPrice: 3.19, promoPrice: null, productUrl: 'https://www.kroger.com/p/milk/1', size: '1 gal' }, 1, 'gal'))
+    : Promise.resolve({ found: null, considered: 4, matchedCount: 0, errors: [], closest: { name: 'Mission Whole Wheat Tortillas', price: 5.49, sizeText: '8 count', reason: 'It is a different product (tortilla).' } })
+
+  const aiStores = [
+    {
+      storeName: 'Tom Thumb - Field St', storeBanner: 'Tom Thumb', storeType: 'physical', priceSource: 'ai_estimated', distanceMiles: 0.6,
+      subtotal: 0, estimatedTax: 0, grandTotal: 0,
+      items: [
+        { ingredientId: 'ing-1', name: 'Signature SELECT 100% Whole Wheat Bread', quantity: 1, unit: 'loaf', unitPrice: 3.49, lineTotal: 3.49, confidence: 'estimated', isLoyaltyPrice: false, pricedSize: { quantity: 20, unit: 'oz' } },
+        { ingredientId: 'ing-2', name: 'Lucerne Whole Milk Gallon', quantity: 1, unit: 'gal', unitPrice: 4.29, lineTotal: 4.29, confidence: 'estimated', isLoyaltyPrice: false, pricedSize: { quantity: 1, unit: 'gal' } },
+      ],
+    },
+    {
+      storeName: 'Aldi - Ross Ave', storeBanner: 'Aldi', storeType: 'physical', priceSource: 'ai_estimated', distanceMiles: 2.1,
+      subtotal: 0, estimatedTax: 0, grandTotal: 0,
+      items: [
+        { ingredientId: 'ing-2', name: 'Friendly Farms Whole Milk', quantity: 1, unit: 'gal', unitPrice: 2.79, lineTotal: 2.79, confidence: 'estimated', isLoyaltyPrice: false, pricedSize: { quantity: 1, unit: 'gal' } },
+      ],
+    },
+  ]
+  function researchProvider() {
+    const research = 'Store: Tom Thumb\n' + '- ing-1 | Whole Wheat Bread | $3.49 | none | FETCHED:no\n'.repeat(4)
+    return {
+      complete: vi.fn()
+        .mockResolvedValueOnce({ content: research, stopReason: 'end_turn', citations: [], serverTools: { webSearches: 4, webFetches: 0, errors: [] } })
+        .mockResolvedValueOnce({ content: '', stopReason: 'tool_use', toolCalls: [{ id: 't1', name: 'record_shopping_plan', input: { stores: aiStores } }] })
+        // grader + narrative + anything else: an unusable answer, so the code's own fallbacks are what is tested
+        .mockResolvedValue({ content: 'n/a', citations: [] }),
+    } as unknown as ReturnType<typeof getProvider>
+  }
+  async function run(maxStores: number, env: Record<string, unknown> = {}) {
+    mockDb()
+    mockFindNearbyLocations.mockResolvedValue([KROGER_LOC])
+    mockFindForRequest.mockImplementation(krogerFind)
+    vi.mocked(getProvider).mockReturnValueOnce(researchProvider())
+    const res = await makeApp().request('/', { method: 'POST', headers: SERVICE_HEADERS, body: JSON.stringify(bodyFor(maxStores)) },
+      { ...BASE_ENV, SHOPPING_V2: 'true', ...env }, MOCK_EXEC_CTX)
+    expect(res.status).toBe(200)
+    return await res.json() as ShoppingPlan
+  }
+
+  it('an AI figure stays in the plan and in the total, labelled as an estimate, and the total says how much of it is estimated', async () => {
+    const plan = await run(5)
+    const tt = plan.stores.find(s => s.storeBanner === 'Tom Thumb')!
+    const bread = tt.items.find(i => i.ingredientId === 'ing-1')!
+    expect(bread).toMatchObject({ provenance: 'model_estimate', confidence: 'estimated', unitPrice: 3.49 })
+    expect(bread.matchNote).toMatch(/^AI estimate\./)
+    expect(bread.priceNotes?.[0]).toMatch(/not checked against a store page/i)
+
+    // Bread exists only as AI estimates → an estimate wins that slot, visibly.
+    const breadWinner = plan.winners!.find(w => w.spec.id === 'ing-1')!
+    expect(breadWinner.winner!.item.provenance).toBe('model_estimate')
+    expect(plan.summary.totalBasis!.ai_estimate).toEqual({ amount: 3.49 + 2.79, count: 2 })
+    expect(plan.summary.totalBasis!.store_api.count).toBe(0)
+    expect(plan.summary.subtotal).toBeCloseTo(6.28, 2)
+  })
+
+  it('the requested amount on each winner is the shopper\'s own ("1 gallon", "1 loaf"), and the spec unit follows it', async () => {
+    const plan = await run(5)
+    const milk = plan.winners!.find(w => w.spec.id === 'ing-2')!
+    expect(milk.requested).toEqual({ name: 'whole milk', quantity: 1, unit: 'gallon' })
+    expect(milk.spec).toMatchObject({ quantity: 1, unit: 'gal' })
+    expect(plan.winners!.find(w => w.spec.id === 'ing-1')!.requested).toEqual({ name: 'whole wheat bread', quantity: 1, unit: 'loaf' })
+  })
+
+  it('a product the store does not have is "not found" with the closest product seen — no substitute is priced', async () => {
+    const plan = await run(5)
+    const bread = plan.stores.find(s => s.storeBanner === 'Kroger')!.items.find(i => i.ingredientId === 'ing-1')!
+    expect(bread.notAvailable).toBe(true)
+    expect(bread.notFoundReason).toBe('None of the 4 products Kroger returned is "whole wheat bread".')
+    expect(bread.closestSeen?.name).toBe('Mission Whole Wheat Tortillas')
+    // An item the research did not list for a store is not found there either, with the reason.
+    const aldiBread = plan.stores.find(s => s.storeBanner === 'Aldi')!.items.find(i => i.ingredientId === 'ing-1')!
+    expect(aldiBread.notAvailable).toBe(true)
+    expect(aldiBread.notFoundReason).toMatch(/did not list "whole wheat bread" for Aldi/)
+  })
+
+  it('stores cut by "max stores" are named with the reason', async () => {
+    const plan = await run(2)
+    expect(plan.stores.map(s => s.storeBanner)).toEqual(['Kroger', 'Tom Thumb'])
+    expect(plan.summary.storesNotShown).toEqual([
+      { storeName: 'Aldi - Ross Ave', reason: expect.stringContaining('your "max stores" setting is 2') },
+    ])
+    const all = await run(5)
+    expect(all.summary.storesNotShown).toBeUndefined()
+  })
+
+  it('Kroger distance is measured, the tax line is labelled as an assumption, and tier limits are listed', async () => {
+    const plan = await run(5)
+    const kroger = plan.stores.find(s => s.storeBanner === 'Kroger')!
+    expect(kroger.distanceMiles).toBeGreaterThan(1.9)
+    expect(kroger.distanceMiles).toBeLessThan(2.3)
+    expect(plan.summary.taxAssumption?.rate).toBe(0.0825)
+    expect(plan.summary.taxAssumption?.note).toMatch(/assumption/)
+    expect(plan.meta.limits?.tier).toBe('pro')
+    expect(plan.meta.limits?.items.find(i => i.label.startsWith('Web searches'))).toMatchObject({ free: '25', pro: '100', yours: '100' })
+  })
+
+  it('with price checking on: the price, name and link come from the store\'s product page, and the AI\'s figure is replaced', async () => {
+    const pageUrl = 'https://www.tomthumb.com/shop/product-details.960197560.html'
+    const realFetch = globalThis.fetch
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      calls.push(url)
+      const body = typeof init?.body === 'string' ? init.body : ''
+      if (url === 'https://google.serper.dev/shopping') {
+        const forTomThumbBread = /whole wheat bread Tom Thumb/.test(body)
+        return new Response(JSON.stringify({ shopping: forTomThumbBread ? [
+          { title: 'Mission Whole Wheat Tortillas 8 ct', price: '$2.99', source: 'Tom Thumb' },
+          { title: 'Signature SELECT Bread 100% Whole Wheat - 20 Oz', price: '$3.99', source: 'Tom Thumb' },
+        ] : [] }), { status: 200 })
+      }
+      if (url === 'https://google.serper.dev/search') return new Response(JSON.stringify({ organic: [] }), { status: 200 })
+      if (url === 'https://api.tavily.com/search') {
+        return new Response(JSON.stringify({ results: /Signature SELECT/.test(body)
+          ? [{ url: pageUrl, title: 'Signature SELECT Bread 100% Whole Wheat - 20 Oz', content: '', score: 0.9 }] : [] }), { status: 200 })
+      }
+      if (url === pageUrl) {
+        return new Response('<html><body><h1>Signature SELECT Bread 100% Whole Wheat - 20 Oz</h1><div>$4.29</div><h2>Similar</h2><a href="/x">Other $1.00</a></body></html>', { status: 200 })
+      }
+      return new Response('nope', { status: 404 })
+    }))
+    try {
+      const plan = await run(2, { SERPER_API_KEY: 's', TAVILY_API_KEY: 't' })
+      const bread = plan.stores.find(s => s.storeBanner === 'Tom Thumb')!.items.find(i => i.ingredientId === 'ing-1')!
+      expect(bread).toMatchObject({
+        name: 'Signature SELECT Bread 100% Whole Wheat - 20 Oz',
+        unitPrice: 4.29, lineTotal: 4.29,
+        provenance: 'page_verified_unbound',
+        shopUrl: pageUrl, proofUrl: pageUrl,
+        pricedSize: { quantity: 20, unit: 'oz' },
+      })
+      expect(bread.matchNote).toMatch(/whole, wheat, bread/)
+      expect(bread.priceNotes?.join(' ')).toMatch(/Google Shopping listed \$3\.99; the product page shows \$4\.29/)
+      expect(bread.priceNotes?.join(' ')).toMatch(/did not confirm it is the price at Tom Thumb - Field St/)
+      // Milk had no listing and no page → the AI figure stays, as an estimate.
+      const milk = plan.stores.find(s => s.storeBanner === 'Tom Thumb')!.items.find(i => i.ingredientId === 'ing-2')!
+      expect(milk.provenance).toBe('model_estimate')
+      expect(plan.summary.totalBasis!.product_page).toEqual({ amount: 4.29, count: 1 })
+      expect(plan.meta.diagnostics!.discovery).toMatchObject({ unbound: 1, fallbackLlm: 1 })
+    } finally {
+      vi.stubGlobal('fetch', realFetch)
+    }
   })
 })

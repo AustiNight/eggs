@@ -16,7 +16,7 @@ import type {
 import { CANONICAL_UNITS, validateSpecInput } from '../types/spec.js'
 import type { ShoppableItemSpec } from '../types/spec.js'
 import { computeBestBasketTotal, extractSpecs } from '../lib/planTotals.js'
-import { parseSize, convertQuantity } from '../lib/units.js'
+import { parseSizes, canonicalUnit } from '../lib/units.js'
 import { selectWinner } from '../lib/bestValue.js'
 import { buildSearchQuery } from '../lib/query-builder.js'
 import type { WinnerResult } from '../lib/bestValue.js'
@@ -35,12 +35,15 @@ import { resolveProductSize } from '../lib/size-resolver.js'
 import { gradeCandidates } from '../lib/candidate-grader.js'
 import type { GradeRequest } from '../lib/candidate-grader.js'
 import { getShopUrl, normalizeBanner } from '../integrations/store-urls.js'
-import { validateUrls } from '../lib/url-validator.js'
-import { verifyProductContent } from '../lib/content-verifier.js'
-import type { StoreSearchResult } from '../integrations/StoreAdapter.js'
+import type { StoreFindResult } from '../integrations/StoreAdapter.js'
+import { costForRequest } from '../lib/product-match.js'
+import {
+  requestsFor, itemFromFind, applyCost, totalBasis, basisSentence, haversineMiles, planLimits,
+  TIER_LIMITS, TAX_RATE, TAX_NOTE,
+} from '../lib/plan-truth.js'
 import { buildNarrativePrompt, fallbackNarrative, ungroundedAmounts } from './plan-narrative.js'
 import type { NarrativeFacts } from './plan-narrative.js'
-import { discoverPrice, type DiscoveredPrice, type DiscoveryDeps } from '../lib/price-discovery.js'
+import { discoverPrice, type DiscoveredPrice, type DiscoveryDeps, type DiscoveryOutcome, type DiscoveryRequest } from '../lib/price-discovery.js'
 import { SerperClient } from '../integrations/serper.js'
 import { TavilyClient } from '../integrations/tavily.js'
 import { FirecrawlClient } from '../integrations/firecrawl.js'
@@ -63,25 +66,17 @@ const plan = new Hono<HonoEnv>()
 // which already returns a CanonicalUnit.
 export function computeLineTotal(
   unitPrice: number,
-  ingredient: { quantity: number; unit: string },
+  ingredient: { quantity: number; unit: string; name?: string },
   pricedSize: { quantity: number; unit: string } | null,
 ): number {
-  if (!pricedSize) return Math.round(unitPrice * 100) / 100
-
-  const qtyInPkgUnits = convertQuantity(
-    ingredient.quantity,
-    ingredient.unit,
-    pricedSize.unit,
-  )
-
-  // Dimension mismatch (e.g. count spec vs mass package) — buy 1 package
-  if (qtyInPkgUnits === null) return Math.round(unitPrice * 100) / 100
-
-  // Unit conversion leaves float dust (1 gal → 128.0000001 fl oz). Without the
-  // tolerance an exact fit rounds up to an extra package and doubles the price.
-  const ratio = qtyInPkgUnits / pricedSize.quantity
-  const packagesNeeded = Math.max(1, Math.ceil(ratio - 1e-6 * Math.max(1, ratio)))
-  return Math.round(unitPrice * packagesNeeded * 100) / 100
+  // One rule for every source (lib/product-match.costForRequest): packages
+  // needed to cover the requested amount × package price; one package when the
+  // size is unknown or can't be compared.
+  return costForRequest(
+    unitPrice,
+    { name: ingredient.name ?? '', quantity: ingredient.quantity, unit: ingredient.unit },
+    pricedSize as { quantity: number; unit: CanonicalUnit } | null,
+  ).lineTotal
 }
 
 // Bounded-concurrency runner — caps simultaneous in-flight tasks so a large
@@ -121,109 +116,101 @@ async function sha256Hex(input: string): Promise<string> {
   return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('')
 }
 
-async function cacheKey(bannerNormalized: string, ingredientName: string, storeId?: string): Promise<string> {
-  const normalized = ingredientName.trim().toLowerCase().replace(/\s+/g, ' ')
+async function cacheKey(bannerNormalized: string, ingredient: { name: string; quantity: number; unit: string }, storeId?: string): Promise<string> {
+  // The product picked depends on the amount asked for (a dozen vs 18 eggs), so
+  // the amount is part of the key.
+  const normalized = `${ingredient.name.trim().toLowerCase().replace(/\s+/g, ' ')}|${ingredient.quantity}|${ingredient.unit.trim().toLowerCase()}`
   const hash = await sha256Hex(normalized)
   // v2: store-scoped. v1 entries (no provenance) are never read again — they
   // expire via their own 24h TTL. storeId is 'unbound' until locator adapters
   // resolve retailerStoreId (Task 7 follow-up); read + write must agree on it.
-  return `item:v2:${bannerNormalized.replace(/\s+/g, '-')}:${storeId ?? 'unbound'}:${hash.slice(0, 24)}`
+  // v3 (2026-12): entries written before the matching/size fixes are never read again.
+  return `item:v3:${bannerNormalized.replace(/\s+/g, '-')}:${storeId ?? 'unbound'}:${hash.slice(0, 24)}`
 }
 
-// ── Kroger: search all ingredients across nearby locations ──────────────────
-// Primary location anchors the store card; per-ingredient fallback cascades
-// through secondary locations when primary has no priced match (common with
-// Kroger's sparser "Fresh Fare" inventory). Each ingredient disambiguates
-// independently.
+// ── Direct-API stores: find each requested item ─────────────────────────────
+// Each list line is looked up with the store client's findForRequest, which
+// picks by match to the requested item and amount (never "first result with a
+// price") and reports not-found with the closest product seen. When the store
+// has nothing for the shopper's words, one broader search term (OFF taxonomy)
+// is tried — matching still uses the shopper's own item name.
+type StoreFinds = {
+  finds: Record<string, StoreFindResult>
+  ontologyFallbackUsed: number
+  ontologyFallbackSucceeded: number
+}
+
+async function findAll(
+  label: string,
+  ingredients: IngredientLine[],
+  requests: Map<string, DiscoveryRequest>,
+  find: (request: DiscoveryRequest, query: string | undefined) => Promise<StoreFindResult>,
+  offTaxonomyClient: OffTaxonomyClient,
+): Promise<StoreFinds> {
+  const finds: Record<string, StoreFindResult> = {}
+  let ontologyFallbackUsed = 0
+  let ontologyFallbackSucceeded = 0
+  await Promise.all(
+    ingredients.map(async (ingredient) => {
+      const request = requests.get(ingredient.id) ?? { name: ingredient.name, quantity: ingredient.quantity, unit: ingredient.unit }
+      try {
+        let result = await find(request, request.query)
+        if (!result.found && result.errors.length === 0) {
+          const broader = await offTaxonomyClient.broaderTerm(request.name).catch(() => null)
+          if (broader && broader.toLowerCase() !== request.name.toLowerCase()) {
+            ontologyFallbackUsed++
+            console.log(`[${label}] "${request.name}" → broader search "${broader}"`)
+            const second = await find(request, broader)
+            if (second.found) {
+              ontologyFallbackSucceeded++
+              result = second
+            }
+          }
+        }
+        finds[ingredient.id] = result
+      } catch (err) {
+        finds[ingredient.id] = { found: null, considered: 0, matchedCount: 0, errors: [errText(err)] }
+      }
+    })
+  )
+  return { finds, ontologyFallbackUsed, ontologyFallbackSucceeded }
+}
+
 async function searchKroger(
   ingredients: IngredientLine[],
+  requests: Map<string, DiscoveryRequest>,
   locations: KrogerLocation[],
   client: KrogerClient,
   offTaxonomyClient: OffTaxonomyClient
-): Promise<{
-  storeName: string
-  storeAddress: string
-  items: Record<string, StoreSearchResult>
-  ontologyFallbackUsed: number
-  ontologyFallbackSucceeded: number
-} | null> {
+): Promise<(StoreFinds & { storeName: string; storeAddress: string }) | null> {
   if (locations.length === 0) return null
   const primary = locations[0]
   const locationIds = locations.map(l => l.locationId)
-
-  const items: Record<string, StoreSearchResult> = {}
-  let ontologyFallbackUsed = 0
-  let ontologyFallbackSucceeded = 0
-
-  await Promise.allSettled(
-    ingredients.map(async (ingredient) => {
-      let result = await client.getPriceForIngredient(ingredient.name, locationIds)
-      if (!result) {
-        const broader = await offTaxonomyClient.broaderTerm(ingredient.name)
-        if (broader && broader.toLowerCase() !== ingredient.name.toLowerCase()) {
-          ontologyFallbackUsed++
-          console.log(`[kroger] "${ingredient.name}" → broader "${broader}"`)
-          result = await client.getPriceForIngredient(broader, locationIds)
-          if (result) ontologyFallbackSucceeded++
-        }
-      }
-      if (result) items[ingredient.id] = result
-    })
-  )
-
+  const result = await findAll('kroger', ingredients, requests,
+    (request, query) => client.findForRequest(request, { locationIds, query }), offTaxonomyClient)
   return {
     storeName: primary.name,
-    storeAddress: [
-      primary.address.addressLine1,
-      primary.address.city,
-      primary.address.state
-    ].join(', '),
-    items,
-    ontologyFallbackUsed,
-    ontologyFallbackSucceeded,
+    storeAddress: [primary.address.addressLine1, primary.address.city, primary.address.state].join(', '),
+    ...result,
   }
 }
 
-// ── Walmart: search all ingredients (national-ish pricing, optional zip) ─────
 async function searchWalmart(
   ingredients: IngredientLine[],
+  requests: Map<string, DiscoveryRequest>,
   client: WalmartClient,
   offTaxonomyClient: OffTaxonomyClient,
   zipCode?: string
-): Promise<{
-  items: Record<string, {
-    sku: string; name: string; brand: string
-    regularPrice: number; promoPrice: number | null
-    productUrl: string; size: string
-  }>
-  ontologyFallbackUsed: number
-  ontologyFallbackSucceeded: number
-}> {
-  const items: Record<string, {
-    sku: string; name: string; brand: string
-    regularPrice: number; promoPrice: number | null
-    productUrl: string; size: string
-  }> = {}
-  let ontologyFallbackUsed = 0
-  let ontologyFallbackSucceeded = 0
+): Promise<StoreFinds> {
+  return findAll('walmart', ingredients, requests,
+    (request, query) => client.findForRequest(request, { zipCode, query }), offTaxonomyClient)
+}
 
-  await Promise.allSettled(
-    ingredients.map(async (ingredient) => {
-      let result = await client.getPriceForIngredient(ingredient.name, zipCode)
-      if (!result) {
-        const broader = await offTaxonomyClient.broaderTerm(ingredient.name)
-        if (broader && broader.toLowerCase() !== ingredient.name.toLowerCase()) {
-          ontologyFallbackUsed++
-          console.log(`[walmart] "${ingredient.name}" → broader "${broader}"`)
-          result = await client.getPriceForIngredient(broader, zipCode)
-          if (result) ontologyFallbackSucceeded++
-        }
-      }
-      if (result) items[ingredient.id] = result
-    })
-  )
-
-  return { items, ontologyFallbackUsed, ontologyFallbackSucceeded }
+/** Distinct upstream errors across a store's lookups, each with how many items it hit. */
+function findErrors(finds: Record<string, StoreFindResult>): string[] {
+  const counts = new Map<string, number>()
+  for (const f of Object.values(finds)) for (const e of f.errors) counts.set(e, (counts.get(e) ?? 0) + 1)
+  return [...counts.entries()].map(([message, n]) => (n > 1 ? `${message} (${n} items)` : message))
 }
 
 // ── Pure helper: validate + normalize AI-returned items (M5) ────────────────
@@ -269,13 +256,8 @@ export function validateAndNormalizeAiItems(rawItems: unknown[]): StoreItem[] {
 // Returns the last "<number> <unit>" in the title that parses as a real unit;
 // null when the title states no size (unknown — never guessed).
 export function sizeFromTitle(title: string): { quantity: number; unit: CanonicalUnit } | null {
-  const matches = [...title.toLowerCase().matchAll(/(\d+(?:\.\d+)?)\s*-?\s*(fl\.?\s*oz|[a-z]+)\b/g)]
-  for (let i = matches.length - 1; i >= 0; i--) {
-    const unitText = matches[i][2].replace(/\./g, '').replace(/\s+/g, ' ')
-    const parsed = parseSize(`${matches[i][1]} ${unitText}`)
-    if (parsed) return parsed
-  }
-  return null
+  const sizes = parseSizes(title)
+  return sizes.length ? { quantity: sizes[sizes.length - 1].quantity, unit: sizes[sizes.length - 1].unit } : null
 }
 
 // ── WS1 honesty contract: map a discovery result onto a StoreItem ────────────
@@ -283,7 +265,7 @@ export function applyDiscoveryResult(
   item: StoreItem,
   d: DiscoveredPrice,
   store: StoreIdentity,
-  ingredient: { quantity: number; unit: string } | undefined,
+  ingredient: { quantity: number; unit: string; name?: string } | undefined,
 ): StoreItem {
   const verified = d.provenance === 'store_page_verified'
   // The price belongs to the product discovery found, which is not necessarily
@@ -292,23 +274,37 @@ export function applyDiscoveryResult(
   // When the title carries no parseable size, pricedSize is null (unknown) and
   // the size resolver gets a chance at it later; it is not guessed.
   const name = d.productTitle.trim() || item.name
-  const pricedSize = d.productTitle.trim() ? sizeFromTitle(d.productTitle) : item.pricedSize
-  const lineTotal = ingredient
-    ? computeLineTotal(d.unitPrice, ingredient, pricedSize)
-    : Math.round(d.unitPrice * 100) / 100
+  const pricedSize = d.pricedSize !== undefined
+    ? d.pricedSize
+    : d.productTitle.trim() ? sizeFromTitle(d.productTitle) : item.pricedSize
+  const cost = ingredient
+    ? costForRequest(d.unitPrice, { name: ingredient.name ?? '', quantity: ingredient.quantity, unit: ingredient.unit }, pricedSize)
+    : null
+  // Everything that described the LLM's product (notes, grade, sku) is dropped.
+  const {
+    matchNote: _m, variants: _v, quantityNote: _q, priceNotes: _p, amountApproximate: _a, outOfStock: _o,
+    notFoundReason: _n, closestSeen: _c, notAvailable: _na, alignmentGrade: _g, sku: _s, ...rest
+  } = item
   return {
-    ...item,
+    ...rest,
     name,
     pricedSize,
     unitPrice: d.unitPrice,
-    lineTotal,
+    lineTotal: cost ? cost.lineTotal : Math.round(d.unitPrice * 100) / 100,
     confidence: verified ? 'real' : 'estimated_with_source',
     provenance: d.provenance,
     verifiedAt: d.verifiedAt,
     verifiedStoreId: verified ? d.verifiedStoreId : undefined,
     proofUrl: d.productUrl ?? undefined,
     productUrl: d.productUrl ?? undefined,
-    shopUrl: d.productUrl ?? getShopUrl(store.banner, item.name),
+    shopUrl: d.productUrl ?? getShopUrl(store.banner, ingredient?.name || item.name),
+    ...(d.matchReason ? { matchNote: d.matchReason } : {}),
+    ...(d.variants?.length ? { variants: d.variants } : {}),
+    ...(cost ? { packages: cost.packages, amountComparable: cost.comparable } : {}),
+    ...(cost?.approximate ? { amountApproximate: true } : {}),
+    ...(cost?.note ? { quantityNote: cost.note } : {}),
+    ...(d.notes.length ? { priceNotes: [...d.notes] } : {}),
+    ...(d.outOfStock ? { outOfStock: true } : {}),
   }
 }
 
@@ -456,14 +452,14 @@ export async function searchNonApiStores(
   // Cost caps per Anthropic web_search (billed $10/1k). Free users capped at 25
   // searches per plan (~$0.25 ceiling); Pro gets headroom to 100.
   const isPro = user?.subscription_tier === 'pro'
-  const maxSearches = isPro ? 100 : 25
+  const maxSearches = isPro ? TIER_LIMITS.webSearches.pro : TIER_LIMITS.webSearches.free
   // Token budgets: paid users get the model's effective max so large shopping
   // lists (20+ ingredients across 5+ stores) never silently truncate the
   // structured tool call. Free users keep generous-but-bounded ceilings to keep
   // worst-case Anthropic costs predictable. Haiku 4.5 supports up to 64K output
   // tokens per call.
-  const PASS1_MAX_TOKENS = isPro ? 64000 : 8000
-  const PASS2_MAX_TOKENS = isPro ? 64000 : 16000
+  const PASS1_MAX_TOKENS = isPro ? TIER_LIMITS.researchTokens.pro : TIER_LIMITS.researchTokens.free
+  const PASS2_MAX_TOKENS = isPro ? TIER_LIMITS.formatTokens.pro : TIER_LIMITS.formatTokens.free
 
   // Two-pass architecture:
   //   Pass 1 — RESEARCH. Web tools enabled, NO record tool. Model does free-form
@@ -730,7 +726,7 @@ async function readCache(
   const hits = new Map<string, CachedStoreItem>()
   await Promise.all(
     pairs.map(async ({ banner, ingredient, storeId }) => {
-      const key = await cacheKey(banner, ingredient.name, storeId)
+      const key = await cacheKey(banner, ingredient, storeId)
       try {
         const raw = await env.URL_CACHE.get(key)
         if (!raw) return
@@ -750,7 +746,7 @@ async function writeCache(
 ): Promise<void> {
   await Promise.all(
     entries.map(async ({ banner, ingredient, storeId, value }) => {
-      const key = await cacheKey(banner, ingredient.name, storeId)
+      const key = await cacheKey(banner, ingredient, storeId)
       try {
         await env.URL_CACHE.put(key, JSON.stringify(value), { expirationTtl: 86400 })
       } catch {
@@ -783,6 +779,20 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
       return i.clarifiedName ?? i.name
     })()
   }))
+
+  // What a product must BE for each list line (the shopper's own words, or the
+  // clarified base name) plus the shopper's clarification answers. `ingredients`
+  // above carries the composed search words in `name`.
+  const requests = requestsFor(body.ingredients, body.resolvedClarifications as Record<string, ClarifiedAttributes | string> | undefined)
+  const requestOf = (i: { id: string; name: string; quantity: number; unit: string }): DiscoveryRequest =>
+    requests.get(i.id) ?? { name: i.name, quantity: i.quantity, unit: i.unit }
+  const tier: 'free' | 'pro' = user?.subscription_tier === 'pro' ? 'pro' : 'free'
+  // No "max stores" in the request means no cut.
+  const maxStores = Number.isFinite(body.settings?.maxStores) ? body.settings.maxStores : Infinity
+  /** Plain-words notices shown with the plan (limits applied, price caveats). */
+  const notices: string[] = []
+  /** Stores that were found but are not in the plan, with the reason. */
+  const storesNotShown: Array<{ storeName: string; reason: string }> = []
 
   // Every source that fails on this plan is recorded here and returned in
   // meta.diagnostics.sourceErrors — no source is dropped without saying so.
@@ -841,10 +851,10 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
   // ── Step 2: Parallel price search ───────────────────────────────────────
   const [krogerSearchOutcome, walmartSearchOutcome, aiSearchOutcome] = await Promise.allSettled([
     krogerClient && krogerLocations.length > 0
-      ? searchKroger(ingredients, krogerLocations, krogerClient, offTaxonomyClient)
+      ? searchKroger(ingredients, requests, krogerLocations, krogerClient, offTaxonomyClient)
       : Promise.resolve(null),
     walmartClient
-      ? searchWalmart(ingredients, walmartClient, offTaxonomyClient, walmartZip)
+      ? searchWalmart(ingredients, requests, walmartClient, offTaxonomyClient, walmartZip)
       : Promise.resolve(null),
     searchNonApiStores(ingredients, body, user, provider, apiCoveredStores,
       (krogerPrimaryLocation ? 1 : 0) + (walmartClient ? 1 : 0))
@@ -864,8 +874,10 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
 
   const krogerResult = krogerSearchOutcome.status === 'fulfilled' ? krogerSearchOutcome.value : null
   const walmartSearchResult = walmartSearchOutcome.status === 'fulfilled' ? walmartSearchOutcome.value : null
-  // Unwrap Walmart items (search function now returns { items, ontologyFallback* })
-  const walmartResult = walmartSearchResult ? walmartSearchResult.items : null
+  const walmartResult = walmartSearchResult ? walmartSearchResult.finds : null
+  // A refused lookup is a source failure, not "the store doesn't carry it".
+  if (krogerResult) for (const m of findErrors(krogerResult.finds)) sourceErrors.push({ source: 'kroger', message: m })
+  if (walmartResult) for (const m of findErrors(walmartResult)) sourceErrors.push({ source: 'walmart', message: m })
   const aiSearchResult = aiSearchOutcome.status === 'fulfilled' ? aiSearchOutcome.value : null
   // Drop AI stores that duplicate a direct-API store (e.g. the model returns
   // "Kroger" despite being told to skip it) — keeps each banner on one card.
@@ -941,71 +953,33 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
     sourceErrors,
   }
 
-  console.log('[plan] results → kroger items:', krogerResult ? Object.keys(krogerResult.items).length : 'null',
-    'walmart items:', walmartResult ? Object.keys(walmartResult).length : 'null',
+  const foundCount = (finds: Record<string, StoreFindResult> | null | undefined) =>
+    finds ? Object.values(finds).filter(f => f.found).length : 'null'
+  console.log('[plan] results → kroger items:', foundCount(krogerResult?.finds),
+    'walmart items:', foundCount(walmartResult),
     'ai stores:', aiStorePlans.length)
 
   // ── Step 3: Assemble store plans ─────────────────────────────────────────
   const allStores: StorePlan[] = []
 
   // Kroger store plan
-  if (krogerResult && Object.keys(krogerResult.items).length > 0) {
-    const krogerItems: StoreItem[] = []
-
-    for (const ingredient of ingredients) {
-      const kr = krogerResult.items[ingredient.id]
-      if (kr) {
-        const effectivePrice = kr.promoPrice ?? kr.regularPrice
-        const krPricedSize = parseSize(kr.size) ?? null
-        krogerItems.push({
-          ingredientId: ingredient.id,
-          name: kr.name,
-          sku: kr.sku,
-          quantity: ingredient.quantity,
-          unit: ingredient.unit,
-          unitPrice: effectivePrice,
-          lineTotal: computeLineTotal(effectivePrice, ingredient, krPricedSize),
-          confidence: 'real',
-          shopUrl: kr.productUrl,
-          productUrl: kr.productUrl,
-          proofUrl: kr.productUrl,
-          isLoyaltyPrice: kr.promoPrice !== null && kr.promoPrice < kr.regularPrice,
-          nonMemberPrice: kr.promoPrice !== null ? kr.regularPrice : undefined,
-          provenance: 'api',
-          verifiedAt: Date.now(),
-          pricedSize: krPricedSize
-        })
-      } else {
-        krogerItems.push({
-          ingredientId: ingredient.id,
-          name: ingredient.name,
-          sku: undefined,
-          quantity: ingredient.quantity,
-          unit: ingredient.unit,
-          unitPrice: 0,
-          lineTotal: 0,
-          confidence: 'estimated',
-          shopUrl: getShopUrl('Kroger', ingredient.name),
-          productUrl: undefined,
-          proofUrl: undefined,
-          isLoyaltyPrice: false,
-          nonMemberPrice: undefined,
-          notAvailable: true,
-          pricedSize: null
-        })
-      }
-    }
-
+  if (krogerResult) {
+    const krogerItems: StoreItem[] = ingredients.map(ingredient =>
+      itemFromFind(ingredient, requestOf(ingredient), krogerResult.finds[ingredient.id] ?? { found: null, considered: 0, matchedCount: 0, errors: ['no result'] }, 'Kroger'))
     const availableItems = krogerItems.filter(i => !i.notAvailable)
     if (availableItems.length > 0) {
       const subtotal = availableItems.reduce((s, i) => s + i.lineTotal, 0)
-      const tax = Math.round(subtotal * 0.0825 * 100) / 100
+      const tax = Math.round(subtotal * TAX_RATE * 100) / 100
+      const geo = krogerPrimaryLocation?.geolocation
       allStores.push({
         storeName: krogerResult.storeName,
         storeBanner: 'Kroger',
         storeBannerNormalized: 'kroger',
         storeAddress: krogerResult.storeAddress,
-        distanceMiles: 0,
+        // Straight-line distance from the search location to this store.
+        distanceMiles: geo && Number.isFinite(geo.latitude) && Number.isFinite(geo.longitude)
+          ? Math.round(haversineMiles(body.location, { lat: geo.latitude, lng: geo.longitude }) * 10) / 10
+          : undefined,
         storeType: 'physical',
         priceSource: 'kroger_api',
         items: krogerItems,
@@ -1013,61 +987,27 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
         estimatedTax: tax,
         grandTotal: Math.round((subtotal + tax) * 100) / 100
       })
+    } else {
+      notices.push(`${krogerResult.storeName} was checked but none of your items was found there, so it is not listed. ${krogerItems.map(i => i.notFoundReason).filter(Boolean).join(' ')}`)
     }
   }
 
   // Walmart store plan
-  if (walmartResult && Object.keys(walmartResult).length > 0) {
-    const walmartItems: StoreItem[] = []
-
-    for (const ingredient of ingredients) {
-      const wm = walmartResult[ingredient.id]
-      if (wm) {
-        const effectivePrice = wm.promoPrice ?? wm.regularPrice
-        const wmPricedSize = parseSize(wm.size) ?? null
-        walmartItems.push({
-          ingredientId: ingredient.id,
-          name: wm.name,
-          sku: wm.sku,
-          quantity: ingredient.quantity,
-          unit: ingredient.unit,
-          unitPrice: effectivePrice,
-          lineTotal: computeLineTotal(effectivePrice, ingredient, wmPricedSize),
-          confidence: 'real',
-          shopUrl: wm.productUrl,
-          productUrl: wm.productUrl,
-          proofUrl: wm.productUrl,
-          isLoyaltyPrice: wm.promoPrice !== null && wm.promoPrice < wm.regularPrice,
-          nonMemberPrice: wm.promoPrice !== null ? wm.regularPrice : undefined,
-          provenance: 'api',
-          verifiedAt: Date.now(),
-          pricedSize: wmPricedSize
-        })
-      } else {
-        walmartItems.push({
-          ingredientId: ingredient.id,
-          name: ingredient.name,
-          sku: undefined,
-          quantity: ingredient.quantity,
-          unit: ingredient.unit,
-          unitPrice: 0,
-          lineTotal: 0,
-          confidence: 'estimated',
-          shopUrl: getShopUrl('Walmart', ingredient.name),
-          productUrl: undefined,
-          proofUrl: undefined,
-          isLoyaltyPrice: false,
-          nonMemberPrice: undefined,
-          notAvailable: true,
-          pricedSize: null
-        })
+  if (walmartResult) {
+    const walmartItems: StoreItem[] = ingredients.map(ingredient => {
+      const item = itemFromFind(ingredient, requestOf(ingredient), walmartResult[ingredient.id] ?? { found: null, considered: 0, matchedCount: 0, errors: ['no result'] }, 'Walmart')
+      if (!item.notAvailable) {
+        item.priceNotes = [
+          ...(item.priceNotes ?? []),
+          `This is Walmart's online price (walmart.com)${walmartZip ? ` for ZIP ${walmartZip}` : ''}. The app does not check a specific Walmart store.`,
+        ]
       }
-    }
-
+      return item
+    })
     const availableItems = walmartItems.filter(i => !i.notAvailable)
     if (availableItems.length > 0) {
       const subtotal = availableItems.reduce((s, i) => s + i.lineTotal, 0)
-      const tax = Math.round(subtotal * 0.0825 * 100) / 100
+      const tax = Math.round(subtotal * TAX_RATE * 100) / 100
       allStores.push({
         storeName: 'Walmart',
         storeBanner: 'Walmart',
@@ -1081,7 +1021,21 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
         estimatedTax: tax,
         grandTotal: Math.round((subtotal + tax) * 100) / 100
       })
+    } else {
+      notices.push(`Walmart was checked but none of your items was found there, so it is not listed. ${walmartItems.map(i => i.notFoundReason).filter(Boolean).join(' ')}`)
     }
+  }
+
+  // The user's "max stores" setting decides how many stores are compared.
+  // Stores beyond it are NOT priced further — and are named in the plan
+  // (summary.storesNotShown) instead of disappearing.
+  const aiSlots = Math.max(0, maxStores - allStores.length)
+  const aiStoresShown = aiStorePlans.slice(0, aiSlots)
+  for (const s of aiStorePlans.slice(aiSlots)) {
+    storesNotShown.push({
+      storeName: s.storeName,
+      reason: `Found by the web research, but your "max stores" setting is ${maxStores} and ${allStores.length + aiStoresShown.length} ${allStores.length + aiStoresShown.length === 1 ? 'store was' : 'stores were'} already included. Raise "max stores" to compare it.`,
+    })
   }
 
   // AI-sourced stores — pad, validate URLs, guarantee shopUrl on every item
@@ -1090,7 +1044,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
   // pre-pass, and the reconcile loop (single source of truth so storeId stays
   // consistent between cache read and write when locator adapters land).
   const storeIdentityByBanner = new Map<string, StoreIdentity>()
-  for (const aiStore of aiStorePlans) {
+  for (const aiStore of aiStoresShown) {
     const bannerKey = aiStore.storeBannerNormalized ?? normalizeBanner(aiStore.storeBanner)
     if (!storeIdentityByBanner.has(bannerKey)) {
       storeIdentityByBanner.set(bannerKey, {
@@ -1104,7 +1058,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
   }
 
   const cacheLookupPairs: Array<{ banner: string; ingredient: IngredientLine; storeId?: string }> = []
-  for (const aiStore of aiStorePlans) {
+  for (const aiStore of aiStoresShown) {
     const bannerKey = aiStore.storeBannerNormalized ?? normalizeBanner(aiStore.storeBanner)
     const storeId = storeIdentityByBanner.get(bannerKey)?.retailerStoreId
     for (const ingredient of ingredients) {
@@ -1113,49 +1067,16 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
   }
   const cacheHits = await readCache(c.env, cacheLookupPairs)
 
-  // Collect candidate proofUrls from the AI response for validation
-  const candidateUrls: string[] = []
-  for (const store of aiStorePlans) {
-    for (const item of store.items) {
-      if (item.proofUrl) candidateUrls.push(item.proofUrl)
-    }
-  }
-  const verifiedUrls = await validateUrls(candidateUrls)
-  diagnostics.ai.proofUrlsValidated = verifiedUrls.size
-
-  // Content-verify each HEAD-ok proofUrl: parse the page HTML and confirm
-  // the product name + price actually appear. Failures downgrade to estimated.
-  const verifiedContentByUrl = new Map<string, boolean>()
-  await Promise.all(
-    aiStorePlans.flatMap(store =>
-      store.items
-        .filter(it => it.proofUrl && verifiedUrls.has(it.proofUrl!))
-        .map(async it => {
-          const result = await verifyProductContent(it.proofUrl!, it.name, it.unitPrice)
-          verifiedContentByUrl.set(it.proofUrl!, result.verified)
-          if (!result.verified) {
-            console.warn('[ai-verify] rejected', { url: it.proofUrl, name: it.name, price: it.unitPrice, reason: result.reason })
-          }
-        })
-    )
-  )
-
-  const totalChecked = verifiedContentByUrl.size
-  const rejected = Array.from(verifiedContentByUrl.values()).filter(v => !v).length
-  console.log('[ai-verify] summary', { totalChecked, rejected, rejectionRate: totalChecked ? rejected / totalChecked : 0 })
-  diagnostics.ai.proofUrlsContentVerified = totalChecked - rejected
-  diagnostics.ai.proofUrlsContentRejected = rejected
-
-  // ── WS1: store-bound price discovery pre-pass ──────────────────────────────
-  // Rate-limit safety is the bounded-concurrency POOL, not an item cap: at most
-  // DISCOVERY_CONCURRENCY items are in flight at once, and each provider leg
-  // (Serper/Tavily 8s, directFetch 6s, Firecrawl 9s) is independently
-  // timeout-bounded, so no item can stall the pool. Provider 429s degrade
-  // gracefully (clients return []/null → shopping_index / LLM fallback; never a
-  // wrong price). Pro lists are NOT item-capped — every line gets the verified-
-  // price upgrade (matches the "pro = unlimited" tier philosophy). The free cap
-  // is cost protection only: overflow items still appear, just via the cheaper
-  // LLM path. Skipped entirely when SERPER_API_KEY is absent.
+  // ── Price check for stores without an API ──────────────────────────────────
+  // For EVERY (store, list line) — not only the lines the AI listed — look the
+  // item up in Google Shopping, find the retailer's own product page, and read
+  // the product's name and price together from that page (lib/price-discovery).
+  // The AI's own source link, when it gave one, is checked first by the same
+  // rule (it used to be accepted when the price appeared anywhere on the page).
+  //
+  // The pool bounds how many lookups are in flight, not how many run. Pro has
+  // no item limit; the free limit (TIER_LIMITS.priceChecks.free) is shown to
+  // the user in meta.limits and, when it bites, in summary.notices.
   // Provider failures (401 bad key, 402/429 out of credits, timeouts) are
   // reported once per distinct message with a count — never swallowed.
   const providerErrorCounts = new Map<string, { source: 'serper' | 'tavily' | 'firecrawl'; message: string; count: number }>()
@@ -1165,43 +1086,41 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
     if (e) e.count++
     else providerErrorCounts.set(k, { source, message, count: 1 })
   })
-  if (!discoveryDeps && aiStorePlans.length > 0) {
+  if (!discoveryDeps && aiStoresShown.length > 0) {
     sourceErrors.push({ source: 'serper', message: 'Price verification did not run: SERPER_API_KEY is not configured, so other-store prices are unverified AI estimates.' })
   }
-  const discoveredByKey = new Map<string, DiscoveredPrice>()
+  const outcomeByKey = new Map<string, DiscoveryOutcome>()
+  const notCheckedKeys = new Set<string>()
   if (discoveryDeps) {
-    const isProDiscovery = user?.subscription_tier === 'pro'
-    // Concurrency tuned to stay under the tightest provider rate limit in the
-    // common path (Tavily dev key ~100 req/min); Firecrawl only fires on
-    // bot-wall fallback and self-limits via its own 429 handling.
     const DISCOVERY_CONCURRENCY = 5
-    // Free-tier cost ceiling (not a list-length limit). Pro is uncapped.
-    const FREE_DISCOVERY_LIMIT = 50
     const locationLabel = user?.default_location_label ?? undefined
 
-    const discoveryCandidates: Array<{ key: string; storeIdentity: StoreIdentity; ingredientName: string }> = []
-    for (const aiStore of aiStorePlans) {
+    const discoveryCandidates: Array<{ key: string; storeIdentity: StoreIdentity; request: DiscoveryRequest }> = []
+    for (const aiStore of aiStoresShown) {
       const bannerKey = aiStore.storeBannerNormalized ?? normalizeBanner(aiStore.storeBanner)
       const storeIdentity = storeIdentityByBanner.get(bannerKey)!
-      for (const item of aiStore.items) {
-        if (item.notAvailable) continue
-        const key = `${bannerKey}::${item.ingredientId}`
+      for (const ingredient of ingredients) {
+        const key = `${bannerKey}::${ingredient.id}`
         if (cacheHits.has(key)) continue
-        const ingredient = ingredients.find(i => i.id === item.ingredientId)
-        discoveryCandidates.push({ key, storeIdentity, ingredientName: ingredient?.name ?? item.name })
+        const aiItem = aiStore.items.find(i => i.ingredientId === ingredient.id)
+        discoveryCandidates.push({
+          key,
+          storeIdentity,
+          request: { ...requestOf(ingredient), ...(aiItem?.proofUrl ? { knownUrls: [aiItem.proofUrl] } : {}) },
+        })
       }
     }
-    const toRun = isProDiscovery
+    const freeLimit = TIER_LIMITS.priceChecks.free
+    const toRun = tier === 'pro' || freeLimit === null
       ? discoveryCandidates
-      : discoveryCandidates.slice(0, FREE_DISCOVERY_LIMIT)
+      : discoveryCandidates.slice(0, freeLimit)
     if (toRun.length < discoveryCandidates.length) {
-      console.log('[discovery] free-tier cost cap:', toRun.length, 'of', discoveryCandidates.length,
-        'items upgraded; overflow uses LLM fallback')
+      for (const cnd of discoveryCandidates.slice(toRun.length)) notCheckedKeys.add(cnd.key)
+      notices.push(`Free plan limit: ${freeLimit} other-store prices are checked against store pages per search. ${discoveryCandidates.length - toRun.length} more were not checked and are shown as AI estimates or not found. Pro has no limit.`)
     }
     await runPooled(
-      toRun.map(({ key, storeIdentity, ingredientName }) => async () => {
-        const result = await discoverPrice(ingredientName, storeIdentity, locationLabel, discoveryDeps)
-        if (result) discoveredByKey.set(key, result)
+      toRun.map(({ key, storeIdentity, request }) => async () => {
+        outcomeByKey.set(key, await discoverPrice(request, storeIdentity, locationLabel, discoveryDeps))
       }),
       DISCOVERY_CONCURRENCY,
     )
@@ -1212,52 +1131,84 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
   }
 
   const cacheWrites: Array<{ banner: string; ingredient: IngredientLine; storeId?: string; value: CachedStoreItem }> = []
+  const money = (n: number) => `$${n.toFixed(2)}`
 
-  for (const aiStore of aiStorePlans) {
+  for (const aiStore of aiStoresShown) {
     const bannerKey = aiStore.storeBannerNormalized ?? normalizeBanner(aiStore.storeBanner)
-    const foundIds = new Set(aiStore.items.map(i => i.ingredientId))
     const storeIdentity = storeIdentityByBanner.get(bannerKey)!
+    const aiItemById = new Map(aiStore.items.map(i => [i.ingredientId, i]))
 
-    for (const item of aiStore.items) {
-      const ingredient = ingredients.find(i => i.id === item.ingredientId)
-      const ingredientName = ingredient?.name ?? item.name
-      const key = `${bannerKey}::${item.ingredientId}`
-
-      // Cache wins (24h fresh, store-scoped). Carries provenance + verifiedAt.
-      const cacheHit = cacheHits.get(key)
-      if (cacheHit) {
-        Object.assign(item, cacheHit.item, {
-          ingredientId: item.ingredientId,
-          pricedSize: cacheHit.item.pricedSize ?? null,
-        })
-        if (!item.provenance) Object.assign(item, downgradeUnverified(item, aiStore.storeBanner, ingredientName))
-        continue
+    aiStore.items = ingredients.map((ingredient): StoreItem => {
+      const request = requestOf(ingredient)
+      const key = `${bannerKey}::${ingredient.id}`
+      const aiItem = aiItemById.get(ingredient.id)
+      const blank: StoreItem = {
+        ingredientId: ingredient.id,
+        name: request.name,
+        quantity: ingredient.quantity,
+        unit: ingredient.unit,
+        unitPrice: 0,
+        lineTotal: 0,
+        confidence: 'estimated',
+        shopUrl: getShopUrl(aiStore.storeBanner, request.name),
+        isLoyaltyPrice: false,
+        pricedSize: null,
       }
 
-      // WS1 discovery upgrade.
-      const discovered = discoveredByKey.get(key)
-      if (discovered) {
-        Object.assign(item, applyDiscoveryResult(item, discovered, storeIdentity, ingredient))
+      // Cache wins (24h fresh, store- and amount-scoped). Carries provenance + notes.
+      const cacheHit = cacheHits.get(key)
+      if (cacheHit) {
+        const cached: StoreItem = {
+          ...cacheHit.item,
+          ingredientId: ingredient.id,
+          quantity: ingredient.quantity,
+          unit: ingredient.unit,
+          pricedSize: cacheHit.item.pricedSize ?? null,
+        }
+        if (!cached.provenance) Object.assign(cached, downgradeUnverified(cached, aiStore.storeBanner, request.name))
+        cached.priceNotes = [...(cached.priceNotes ?? []), `Reused from a check made ${Math.max(0, Math.round((Date.now() - cacheHit.cachedAt) / 3600000))} hour(s) ago (results are kept for 24 hours).`]
+        return cached
+      }
+
+      const outcome = outcomeByKey.get(key)
+      let item: StoreItem
+      if (outcome?.price) {
+        // A matching product was found: name, size and price all come from it.
+        item = applyDiscoveryResult({ ...blank, quantity: ingredient.quantity, unit: ingredient.unit }, outcome.price, storeIdentity, request)
+      } else if (aiItem && !aiItem.notAvailable && aiItem.unitPrice > 0) {
+        // Only the AI's own figure exists. It stays, labelled as what it is.
+        diagnostics.discovery.fallbackLlm++
+        const whyUnchecked = !discoveryDeps
+          ? 'It was not checked against a store page: price checking is not configured.'
+          : notCheckedKeys.has(key)
+            ? 'It was not checked against a store page: the free plan limit for price checks was reached.'
+            : outcome?.closest
+              ? `A search of ${aiStore.storeBanner} found no matching product; the closest was "${outcome.closest.name}" at ${money(outcome.closest.price)} (${outcome.closest.reason})`
+              : `A search of ${aiStore.storeBanner} found no matching product to check it against.`
+        item = {
+          ...aiItem,
+          ...downgradeUnverified(aiItem, aiStore.storeBanner, request.name),
+          quantity: ingredient.quantity,
+          unit: ingredient.unit,
+          matchNote: `AI estimate. The AI named "${aiItem.name}" for "${request.name}"; neither the product nor the price was read from a store page.`,
+          priceNotes: [whyUnchecked, ...(outcome?.trail ?? [])],
+        }
       } else {
-        // Fall back to the LLM's own claim — keep confident ONLY if its proofUrl
-        // passed HEAD + content checks. LLM fetches are never store-bound → cap
-        // at page_verified_unbound; otherwise downgrade to an honest estimate.
-        const urlOk = item.proofUrl && verifiedUrls.has(item.proofUrl)
-        const contentOk = item.proofUrl ? verifiedContentByUrl.get(item.proofUrl) === true : false
-        if (urlOk && contentOk) {
-          item.productUrl = item.proofUrl
-          item.shopUrl = item.proofUrl as string
-          item.provenance = 'page_verified_unbound'
-          item.verifiedAt = Date.now()
-          if (item.confidence === 'real') item.confidence = 'estimated_with_source'
-        } else {
-          diagnostics.discovery.fallbackLlm++
-          Object.assign(item, downgradeUnverified(item, aiStore.storeBanner, ingredientName))
+        const why = !discoveryDeps
+          ? `The web research did not list "${request.name}" for ${aiStore.storeBanner}, and price checking is not configured.`
+          : notCheckedKeys.has(key)
+            ? `The web research did not list "${request.name}" for ${aiStore.storeBanner}, and it was not looked up: the free plan limit for price checks was reached.`
+            : `No product matching "${request.name}" was found for ${aiStore.storeBanner}. ${(outcome?.trail ?? []).join(' ')}`
+        item = {
+          ...blank,
+          notAvailable: true,
+          notFoundReason: why.trim(),
+          ...(outcome?.closest ? { closestSeen: outcome.closest } : {}),
         }
       }
 
       // Persist resolved item to cache for 24h (store-scoped).
-      if (ingredient && !item.notAvailable && item.unitPrice > 0) {
+      if (!item.notAvailable && item.unitPrice > 0) {
         cacheWrites.push({
           banner: bannerKey,
           storeId: storeIdentity.retailerStoreId,
@@ -1273,30 +1224,8 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
           },
         })
       }
-    }
-
-    // Pad items the AI didn't return — still guarantee a shopUrl (UNCHANGED block)
-    for (const ingredient of ingredients) {
-      if (!foundIds.has(ingredient.id)) {
-        aiStore.items.push({
-          ingredientId: ingredient.id,
-          name: ingredient.name,
-          sku: undefined,
-          quantity: ingredient.quantity,
-          unit: ingredient.unit,
-          unitPrice: 0,
-          lineTotal: 0,
-          confidence: 'estimated',
-          shopUrl: getShopUrl(aiStore.storeBanner, ingredient.name),
-          productUrl: undefined,
-          proofUrl: undefined,
-          isLoyaltyPrice: false,
-          nonMemberPrice: undefined,
-          notAvailable: true,
-          pricedSize: null
-        })
-      }
-    }
+      return item
+    })
 
     aiStore.storeBannerNormalized = bannerKey
     allStores.push(aiStore)
@@ -1353,6 +1282,13 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
             ])
             if (resolved) {
               i.pricedSize = { quantity: resolved.quantity, unit: resolved.unit }
+              if (resolved.source !== 'parseSize') {
+                // The size did not come from this product's own listing.
+                const from = resolved.source === 'fdc' ? 'the USDA food database'
+                  : resolved.source === 'off' ? 'Open Food Facts'
+                  : resolved.source === 'web_fetch' ? 'an AI read of the product page' : 'an AI web search'
+                i.priceNotes = [...(i.priceNotes ?? []), `The listing did not state a package size. ${resolved.quantity} ${resolved.unit} was looked up from ${from} by product name and may belong to a similar product.`]
+              }
               // Track source for diagnostics (P3.1)
               sizeResolutionSources.set(
                 `${store.storeBannerNormalized}::${i.ingredientId}`,
@@ -1389,18 +1325,25 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
     for (const item of store.items) {
       if (item.notAvailable) continue
       const ingredient = ingredients.find(i => i.id === item.ingredientId)
-      if (ingredient) item.lineTotal = computeLineTotal(item.unitPrice, ingredient, item.pricedSize)
+      if (ingredient) applyCost(item, requestOf(ingredient))
     }
     const avail = store.items.filter(i => !i.notAvailable)
     const sub = Math.round(avail.reduce((s, i) => s + i.lineTotal, 0) * 100) / 100
-    const tax = Math.round(sub * 0.0825 * 100) / 100
+    const tax = Math.round(sub * TAX_RATE * 100) / 100
     store.subtotal = sub
     store.estimatedTax = tax
     store.grandTotal = Math.round((sub + tax) * 100) / 100
   }
 
-  // Enforce maxStores
-  const finalStores = allStores.slice(0, body.settings.maxStores)
+  // Enforce maxStores. Other-store slots were already limited above; this can
+  // only cut a directly connected store (e.g. "max stores" = 1). Say so.
+  const finalStores = allStores.slice(0, maxStores)
+  for (const s of allStores.slice(finalStores.length)) {
+    storesNotShown.push({
+      storeName: s.storeName,
+      reason: `Priced (${s.items.filter(i => !i.notAvailable).length} of ${ingredients.length} items, subtotal $${s.subtotal.toFixed(2)}), but your "max stores" setting is ${maxStores}. Raise "max stores" to compare it.`,
+    })
+  }
 
   const allItems: StoreItem[] = finalStores.flatMap(s => s.items.filter(i => !i.notAvailable))
   const realCount = allItems.filter(i => i.confidence === 'real').length
@@ -1462,7 +1405,16 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
     }
     const synthesizedSpecs = extractSpecs(interimPlan)
     const clientSpecsById = new Map(clientSpecs.map(s => [s.id, s]))
-    resolvedSpecs = synthesizedSpecs.map(s => clientSpecsById.get(s.id) ?? s)
+    // The amount is the shopper's own (their list line), never the resolver
+    // model's rewrite: "1 gallon" used to come back as "1 l" (live 2026-12-11).
+    const lineById = new Map(body.ingredients.map(l => [l.id, l]))
+    resolvedSpecs = synthesizedSpecs.map(s => {
+      const spec = clientSpecsById.get(s.id) ?? s
+      const line = lineById.get(spec.id)
+      if (!line) return spec
+      const unit = canonicalUnit(line.unit)
+      return { ...spec, quantity: line.quantity, ...(unit ? { unit } : {}) }
+    })
 
     // ── P2.7: LLM candidate grader — grade each spec's candidates in parallel ──
     // Build per-spec candidate lists from all stores (skip notAvailable items).
@@ -1479,7 +1431,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
               brand: (item as StoreItem & { brand?: string }).brand ?? '',
               size: item.pricedSize
                 ? `${item.pricedSize.quantity} ${item.pricedSize.unit}`
-                : (item as StoreItem & { size?: string }).size ?? 'unknown',
+                : item.sizeText ?? (item as StoreItem & { size?: string }).size ?? 'unknown',
               unitPrice: item.unitPrice,
             })
           }
@@ -1558,12 +1510,16 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
       .length
 
     // Compute per-item winners and attach to the plan.
-    planWinners = resolvedSpecs.map(spec => selectWinner(spec, finalStores, userProfile))
+    planWinners = resolvedSpecs.map(spec => {
+      const line = lineById.get(spec.id)
+      const result = selectWinner(spec, finalStores, userProfile)
+      return line ? { ...result, requested: { name: requestOf(line).name, quantity: line.quantity, unit: line.unit } } : result
+    })
 
     // Sum winner lineTotals for the best-basket total (replaces the legacy summing bug).
     const winnerSubtotalRaw = planWinners.reduce((s, w) => s + (w.winner?.item.lineTotal ?? 0), 0)
     subtotal = Math.round(winnerSubtotalRaw * 100) / 100
-    tax = Math.round(subtotal * 0.0825 * 100) / 100
+    tax = Math.round(subtotal * TAX_RATE * 100) / 100
     total = Math.round((subtotal + tax) * 100) / 100
     bestBasketTotal = total
   } else {
@@ -1599,6 +1555,13 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
     )
   )
 
+  // How much of the total rests on each kind of price. Estimates stay in the
+  // total and can win a best-basket slot; this says, in dollars, how much of
+  // it they are.
+  const basis = planWinners
+    ? totalBasis(planWinners.map(w => ({ name: w.requested?.name ?? w.spec.displayName, item: w.winner?.item ?? null })))
+    : totalBasis(finalStores.flatMap(s => s.items.filter(i => !i.notAvailable).map(item => ({ name: item.name, item }))))
+
   const narrativeFacts: NarrativeFacts = {
     requested: ingredients.length,
     matched: ingredients.length - trulyUnmatched.length,
@@ -1607,7 +1570,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
       name: s.storeName,
       source: s.priceSource === 'kroger_api' ? 'live Kroger API'
         : s.priceSource === 'walmart_api' ? 'live Walmart API'
-        : 'AI web search + URL validation',
+        : 'web research, Google Shopping and store product pages',
       subtotal: s.subtotal,
       itemsPriced: s.items.filter(i => !i.notAvailable).length,
     })),
@@ -1616,6 +1579,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
     realCount,
     estimatedCount,
     ingredientNames: ingredients.map(i => i.name.toLowerCase()),
+    basis,
   }
 
   let planNarrative = ''
@@ -1660,6 +1624,8 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
         : undefined,
       // M9: persist resolved specs for future reads / recompute-at-read
       ...(resolvedSpecs ? { specs: resolvedSpecs } : {}),
+      // The limits this search ran under (free vs Pro), for display.
+      limits: planLimits(tier, parseInt(c.env.FREE_MONTHLY_LIMIT ?? '3')),
       // P3.1: backend diagnostics — size resolver, grader, ontology, AI passes
       diagnostics,
     },
@@ -1671,7 +1637,11 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
       estimatedTax: Math.round(tax * 100) / 100,
       total,
       realPriceCount: realCount,
-      estimatedPriceCount: estimatedCount
+      estimatedPriceCount: estimatedCount,
+      totalBasis: basis,
+      taxAssumption: { rate: TAX_RATE, note: TAX_NOTE },
+      ...(storesNotShown.length ? { storesNotShown } : {}),
+      ...(notices.length ? { notices } : {}),
     },
     // M9: attach winners for the best-basket UI (only on SHOPPING_V2 plans)
     ...(planWinners ? { winners: planWinners } : {}),
@@ -1680,7 +1650,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
   }
 
   // P4.1: Honest store-count — populate storeShortfall when fewer stores than requested
-  if (finalStores.length < body.settings.maxStores) {
+  if (finalStores.length < maxStores && Number.isFinite(maxStores)) {
     let shortfallReason: 'no_additional_banners' | 'ai_pass1_failed' | 'ai_pass2_failed'
     if (diagnostics.ai.pass1Failed) shortfallReason = 'ai_pass1_failed'
     else if (diagnostics.ai.pass2Failed) shortfallReason = 'ai_pass2_failed'

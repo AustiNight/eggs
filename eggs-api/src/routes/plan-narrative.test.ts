@@ -106,8 +106,8 @@ describe('buildNarrativePrompt', () => {
 
   it('includes real vs estimated price counts', () => {
     const prompt = buildNarrativePrompt(baseFacts)
-    expect(prompt).toContain('5 live')
-    expect(prompt).toContain('1 estimated')
+    expect(prompt).toContain('5 from store price feeds or store-confirmed pages')
+    expect(prompt).toContain('1 not confirmed for the store')
   })
 
   it('includes total', () => {
@@ -220,5 +220,37 @@ describe('ungroundedAmounts — narrative may only quote the plan\'s own figures
     expect(p).toContain('Best-basket total (with tax): $46.02')
     expect(p).toContain('NOT the total at any single store')
     expect(p).toContain('pre-tax subtotal $28.77 for the 2 of 3 items it had')
+  })
+})
+
+// ── Accuracy batch 2026-12: the summary says how much of the total is estimated ──
+
+describe('narrative — estimated share of the total', () => {
+  const facts: NarrativeFacts = {
+    requested: 3, matched: 3, unmatchedNames: [],
+    stores: [{ name: 'Kroger', source: 'live Kroger API', subtotal: 5.08 }],
+    total: 12.2, totalKind: 'best_basket', realCount: 2, estimatedCount: 3,
+    basis: {
+      store_api: { amount: 5.08, count: 2 },
+      product_page: { amount: 0, count: 0 },
+      shopping_listing: { amount: 0, count: 0 },
+      ai_estimate: { amount: 6.19, count: 1 },
+      notFound: [],
+    },
+  }
+  it('the prompt gives the estimated amount and requires it to be stated', () => {
+    const prompt = buildNarrativePrompt(facts)
+    expect(prompt).toContain('$6.19 (1 item) is AI estimates, not prices from a store')
+    expect(prompt).toMatch(/6\. The total includes AI estimates\. You MUST say so/)
+  })
+  it('no estimate rule when nothing is estimated', () => {
+    const prompt = buildNarrativePrompt({ ...facts, basis: { ...facts.basis!, ai_estimate: { amount: 0, count: 0 } } })
+    expect(prompt).not.toMatch(/You MUST say so/)
+  })
+  it('the fallback summary states it too', () => {
+    expect(fallbackNarrative(facts)).toContain('$6.19 (1 item) is AI estimates, not prices from a store')
+  })
+  it('the estimated amount is a known plan figure, not an invented one', () => {
+    expect(ungroundedAmounts('About $6.19 of the $12.20 total is AI estimates.', facts)).toEqual([])
   })
 })

@@ -59,6 +59,39 @@ export class SerperClient {
     }
   }
 
+  /**
+   * Plain Google web search (1 credit). Used to find a retailer's own product
+   * page: `site:<domain> <product title>`. Returns organic results in order.
+   */
+  async web(query: string, locationLabel?: string): Promise<Array<{ url: string; title: string; snippet: string }>> {
+    const controller = new AbortController()
+    const t = setTimeout(() => controller.abort(), this.timeoutMs)
+    try {
+      const res = await this.fetchImpl('https://google.serper.dev/search', {
+        method: 'POST',
+        headers: { 'X-API-KEY': this.apiKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q: query, ...(locationLabel ? { location: locationLabel } : {}), num: 10 }),
+        signal: controller.signal,
+      })
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '<unreadable>')
+        console.warn('[serper] web non-ok', res.status, errBody)
+        this.onError?.(`Serper web search failed: HTTP ${res.status} ${errBody}`)
+        return []
+      }
+      const data = (await res.json()) as { organic?: Array<{ link?: string; title?: string; snippet?: string }> }
+      return (data.organic ?? [])
+        .filter(r => typeof r.link === 'string')
+        .map(r => ({ url: r.link as string, title: r.title ?? '', snippet: r.snippet ?? '' }))
+    } catch (err) {
+      console.warn('[serper] web threw', err instanceof Error ? err.message : err)
+      this.onError?.(`Serper web search failed: ${err instanceof Error ? err.message : String(err)}`)
+      return []
+    } finally {
+      clearTimeout(t)
+    }
+  }
+
   /** Loose banner match: normalized-banner token containment either way.
    * Prevents short-slug false positives (e.g., 'al' matching 'albertsons')
    * with 4-char minimum on the contained string, except for exact matches.

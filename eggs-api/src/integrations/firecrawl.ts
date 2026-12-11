@@ -17,12 +17,14 @@ export type FirecrawlAction =
 export interface ScrapeOptions {
   headers?: Record<string, string>
   actions?: FirecrawlAction[]
-  /** Firecrawl API timeout in milliseconds (1000–300000). Default 9000 to fit the per-item plan ceiling. */
+  /** Firecrawl API timeout in milliseconds (1000–300000). Default 30000: a product page behind a bot wall needs the browser path, which the old 9000 cut off. */
   timeoutMs?: number
 }
 
 export interface ScrapeResult {
   markdown: string
+  /** The page's own structured product data (name + offer price), when it has any. */
+  product?: FirecrawlProduct | null
   statusCode: number
   sourceUrl: string
 }
@@ -84,10 +86,10 @@ export class FirecrawlClient {
         headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           url,
-          formats: ['markdown'],
+          formats: ['markdown', 'product'],
           onlyMainContent: true,
           proxy: 'auto',
-          timeout: opts.timeoutMs ?? 9000,
+          timeout: opts.timeoutMs ?? 30000,
           ...(opts.headers ? { headers: opts.headers } : {}),
           ...(opts.actions?.length ? { actions: opts.actions } : {}),
         }),
@@ -100,16 +102,22 @@ export class FirecrawlClient {
       }
       const data = (await res.json()) as {
         success?: boolean
-        data?: { markdown?: string; metadata?: { statusCode?: number; sourceURL?: string } }
+        error?: string
+        data?: { markdown?: string; product?: FirecrawlProduct | null; metadata?: { statusCode?: number; sourceURL?: string } }
       }
-      if (!data.success || !data.data?.markdown) return null
+      if (!data.success || !data.data?.markdown) {
+        this.onError?.(`Firecrawl scrape of ${url} returned no page content${data.error ? `: ${data.error}` : ''}`)
+        return null
+      }
       const statusCode = data.data.metadata?.statusCode ?? 0
       if (statusCode < 200 || statusCode >= 300) {
         console.warn('[firecrawl] scrape non-2xx page status', statusCode, url)
+        this.onError?.(`Firecrawl reached ${url} but the site answered HTTP ${statusCode}`)
         return null
       }
       return {
         markdown: data.data.markdown,
+        product: data.data.product && typeof data.data.product === 'object' ? data.data.product : null,
         statusCode,
         sourceUrl: data.data.metadata?.sourceURL ?? url,
       }

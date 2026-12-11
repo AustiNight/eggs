@@ -133,28 +133,34 @@ describe('resolveProductSize — tier 2: FDC succeeds', () => {
     expect(off.searchByName).not.toHaveBeenCalled()
   })
 
-  it('uses servingSize + servingSizeUnit when packageWeight is absent', async () => {
-    const fdc = makeFdcStub([{ servingSize: 454, servingSizeUnit: 'g', packageWeight: null }])
+  it('does NOT use a serving size as the package size (live: milk "240 g", eggs "50 g")', async () => {
+    const fdc = makeFdcStub([{ servingSize: 240, servingSizeUnit: 'ml', packageWeight: null }])
     const off = makeOffStub()
     const llm = makeLlmStub('')
     const env = makeEnv()
 
     const result = await resolveProductSize(
-      { name: 'Ground Beef', brand: 'Generic', size: 'Not Parseable Size Label' },
+      { name: 'Whole Milk', brand: 'Generic', size: 'Not Parseable Size Label' },
       env,
       llm,
       fdc as never,
       off as never,
     )
 
-    expect(result).not.toBeNull()
-    expect(result!.source).toBe('fdc')
-    expect(result!.unit).toBe('g')
-    expect(result!.quantity).toBe(454)
+    expect(result?.source).not.toBe('fdc')
+    expect(off.searchByName).toHaveBeenCalled()
   })
-})
 
-describe('resolveProductSize — tier 3: OFF succeeds', () => {
+  it('reads the size from the product name before asking any database', async () => {
+    const fdc = makeFdcStub([{ packageWeight: '8 oz' }])
+    const result = await resolveProductSize(
+      { name: 'Great Value Whole Vitamin D Milk, Gallon, 128 fl oz' },
+      makeEnv(), makeLlmStub(''), fdc as never, makeOffStub() as never,
+    )
+    expect(result).toEqual({ quantity: 128, unit: 'fl_oz', source: 'parseSize' })
+    expect(fdc.searchBrandedByName).not.toHaveBeenCalled()
+  })
+
   it('returns OFF quantity when parseSize + FDC both fail', async () => {
     const fdc = makeFdcStub([]) // empty results
     const off = makeOffStub('500 g')
@@ -298,7 +304,7 @@ describe('resolveProductSize — KV cache hit skips tier', () => {
 
     // Pre-populate the FDC cache with a valid result
     const cachedValue = JSON.stringify({ quantity: 32, unit: 'oz', source: 'fdc' })
-    fdcStore.set('fdc-size:oscar mayer:deli thin sliced turkey', cachedValue)
+    fdcStore.set('fdc-size:v2:oscar mayer:deli thin sliced turkey', cachedValue)
 
     const result = await resolveProductSize(
       { name: 'Deli Thin Sliced Turkey', brand: 'Oscar Mayer', size: 'Family Size' },
@@ -324,7 +330,7 @@ describe('resolveProductSize — KV cache hit skips tier', () => {
     const { kv: URL_CACHE, store: urlStore } = makeKvStub()
 
     // Negative-cache all tiers
-    fdcStore.set('fdc-size:mystery brand:mystery product', 'null')
+    fdcStore.set('fdc-size:v2:mystery brand:mystery product', 'null')
     offStore.set('off-size:mystery brand:mystery product', 'null')
     urlStore.set('wsearch-size:mystery brand:mystery product', 'null')
 

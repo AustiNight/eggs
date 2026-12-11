@@ -22,7 +22,7 @@ describe('FirecrawlClient.scrape', () => {
     expect(out?.sourceUrl).toBe('https://www.heb.com/product-detail/x/1')
   })
 
-  it('passes headers, actions, and timeout through; defaults timeout 9000', async () => {
+  it('passes headers, actions, and timeout through; defaults timeout 30000', async () => {
     const f = mockFetch(SCRAPE_RESPONSE)
     await new FirecrawlClient('fc-x', f).scrape('https://x.com/p', {
       headers: { Cookie: 'store=42' },
@@ -36,13 +36,13 @@ describe('FirecrawlClient.scrape', () => {
     expect(body.actions).toEqual([{ type: 'wait', milliseconds: 500 }])
     expect(body.timeout).toBe(9000)
     expect(body.proxy).toBe('auto')
-    expect(body.formats).toEqual(['markdown'])
+    expect(body.formats).toEqual(['markdown', 'product'])
     expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer fc-x')
 
     const f2 = mockFetch(SCRAPE_RESPONSE)
     await new FirecrawlClient('fc-x', f2).scrape('https://x.com/p')
     const body2 = JSON.parse((f2 as ReturnType<typeof vi.fn>).mock.calls[0][1].body as string)
-    expect(body2.timeout).toBe(9000)
+    expect(body2.timeout).toBe(30000)
     expect(body2).not.toHaveProperty('headers')
     expect(body2).not.toHaveProperty('actions')
   })
@@ -55,6 +55,21 @@ describe('FirecrawlClient.scrape', () => {
     expect(await new FirecrawlClient('k', mockFetch({}, false, 429)).scrape('https://x.com')).toBeNull()
     const boom = vi.fn().mockRejectedValue(new Error('net')) as unknown as typeof fetch
     expect(await new FirecrawlClient('k', boom).scrape('https://x.com')).toBeNull()
+  })
+
+  it('returns the page\'s structured product data alongside the text', async () => {
+    const product = { title: 'Signature SELECT Bread 100% Wheat - 20 Oz', variants: [{ price: { amount: 3.99, currency: 'USD' } }] }
+    const out = await new FirecrawlClient('k', mockFetch({ success: true, data: { markdown: 'text', product, metadata: { statusCode: 200 } } })).scrape('https://x.com/p')
+    expect(out?.product?.title).toBe('Signature SELECT Bread 100% Wheat - 20 Oz')
+    expect(out?.product?.variants?.[0].price?.amount).toBe(3.99)
+  })
+
+  it('reports why a scrape produced nothing (site status), not just null', async () => {
+    const errors: string[] = []
+    const c = new FirecrawlClient('k', mockFetch({ success: true, data: { markdown: 'Denied', metadata: { statusCode: 403 } } }))
+    c.onError = m => errors.push(m)
+    expect(await c.scrape('https://x.com/p')).toBeNull()
+    expect(errors[0]).toMatch(/HTTP 403/)
   })
 
   it('respects timeoutMs override', async () => {

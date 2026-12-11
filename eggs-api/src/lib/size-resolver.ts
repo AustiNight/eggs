@@ -18,7 +18,7 @@ import type { KVLike } from './cacheKV.js'
 import type { ModelProvider, AnthropicTool } from '../providers/index.js'
 import type { UsdaFdcClient } from '../integrations/usda-fdc.js'
 import type { OpenFoodFactsClient } from '../integrations/openfoodfacts.js'
-import { parseSize } from './units.js'
+import { parseSize, parseSizes } from './units.js'
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -178,9 +178,16 @@ export async function resolveProductSize(
       return { quantity: parsed.quantity, unit: parsed.unit, source: 'parseSize' }
     }
   }
+  // The product's own name often states the size ("… Whole Milk, 1 Gallon").
+  const fromName = parseSizes(name)
+  if (fromName.length > 0) {
+    const last = fromName[fromName.length - 1]
+    return { quantity: last.quantity, unit: last.unit, source: 'parseSize' }
+  }
 
   // ── Tier 2: USDA FDC ──────────────────────────────────────────────────────
-  const fdcCacheKey = `fdc-size:${brandLc}:${nameLc}`
+  // v2: entries written before 2026-12 may hold serving sizes; never read them.
+  const fdcCacheKey = `fdc-size:v2:${brandLc}:${nameLc}`
   const fdcCached = await kvGet(env.FDC_CACHE, fdcCacheKey)
   if (fdcCached.hit) {
     if (fdcCached.value !== null) return fdcCached.value
@@ -199,15 +206,9 @@ export async function resolveProductSize(
             return result
           }
         }
-        // Fall back to servingSize + servingSizeUnit
-        if (hit.servingSize !== null && hit.servingSizeUnit) {
-          const unit = canonicalizeFdcUnit(hit.servingSizeUnit)
-          if (unit) {
-            const result: ResolvedSize = { quantity: hit.servingSize!, unit, source: 'fdc' }
-            await kvPut(env.FDC_CACHE, fdcCacheKey, result, TTL_POSITIVE)
-            return result
-          }
-        }
+        // A serving size is NOT a package size. Until 2026-12 it was used as a
+        // fallback here, which is how a gallon of milk became "240 g" and a
+        // carton of eggs "50 g". No package weight → this hit says nothing.
       }
       // FDC had results but none parseable — negative cache
       await kvPut(env.FDC_CACHE, fdcCacheKey, null, TTL_NEGATIVE)

@@ -237,7 +237,9 @@ describe('selectWinner — unit mismatch: spec in count, candidate in mass → m
           ingredientId: 'eggs',
           name: 'eggs by the pound',
           unit: '1 lb',
-          lineTotal: 4.50,
+          unitPrice: 4.50,
+          // a dozen needs two 1 lb packs (about 9 eggs each)
+          lineTotal: 9.00,
           pricedSize: { quantity: 453.592, unit: 'g' },
         }),
       ],
@@ -248,7 +250,7 @@ describe('selectWinner — unit mismatch: spec in count, candidate in mass → m
       storeName: 'Store B',
       distanceMiles: 1.0,
       items: [
-        makeItem({ ingredientId: 'eggs', name: 'one dozen eggs', unit: '1 dozen', lineTotal: 5.00 }),
+        makeItem({ ingredientId: 'eggs', name: 'one dozen eggs', unit: '1 dozen', unitPrice: 5.00, lineTotal: 5.00 }),
       ],
     })
 
@@ -285,6 +287,7 @@ describe('selectWinner — countable Case A with non-base count unit (dozen) —
           ingredientId: 'eggs',
           name: 'one dozen eggs',
           unit: '1 dozen',
+          unitPrice: 3.00,
           lineTotal: 3.00,
           pricedSize: null,    // force parseSize path to exercise toBase conversion
         }),
@@ -320,6 +323,7 @@ describe('selectWinner — countable Case B with natural lb unit (no pre-convers
           ingredientId: 'eggs',
           name: 'eggs by the pound',
           unit: '1 lb',
+          unitPrice: 4.50,
           lineTotal: 4.50,
           pricedSize: null,    // force parseSize path to exercise toBase conversion
         }),
@@ -997,5 +1001,51 @@ describe('P2.8 — unparseable-size candidates with grades: wrong_product exclud
     expect(ungradedCand).toBeDefined()
     expect(ungradedCand!.excludeReason).toBe('size_unparseable')
     expect(ungradedCand!.pricePerBase).not.toBeNull()
+  })
+})
+
+// ─── Accuracy batch 2026-12: rank by what the shopper pays ───────────────────
+
+describe('selectWinner — the cheapest way to buy the requested amount wins', () => {
+  it('a dearer, nearer store does not beat a cheaper one (live: Kroger at distance 0 won at +$1.40 a gallon)', () => {
+    const spec = makeSpec({ id: 'milk', displayName: 'whole milk', quantity: 1, unit: 'gal' })
+    const near = makeStore({ storeName: 'Kroger', distanceMiles: 0, items: [
+      makeItem({ ingredientId: 'milk', name: 'Kroger Whole Milk Gallon', unit: 'gal', unitPrice: 4.19, lineTotal: 4.19, pricedSize: { quantity: 1, unit: 'gal' } }),
+    ] })
+    const far = makeStore({ storeName: 'Aldi', distanceMiles: 6, items: [
+      makeItem({ ingredientId: 'milk', name: 'Friendly Farms Whole Milk Gallon', unit: 'gal', unitPrice: 2.79, lineTotal: 2.79, pricedSize: { quantity: 1, unit: 'gal' } }),
+    ] })
+    expect(selectWinner(spec, [near, far], noUser).winner!.storeName).toBe('Aldi')
+  })
+
+  it('for one dozen, a $1.89 12-count beats a $2.79 18-count even though the 18-count is cheaper per egg', () => {
+    const spec = makeSpec({ id: 'eggs', displayName: 'large eggs', quantity: 1, unit: 'dozen' })
+    const a = makeStore({ storeName: 'A', items: [
+      makeItem({ ingredientId: 'eggs', name: 'Large Eggs 18 ct', unit: 'dozen', unitPrice: 2.79, lineTotal: 2.79, pricedSize: { quantity: 18, unit: 'each' } }),
+    ] })
+    const b = makeStore({ storeName: 'B', items: [
+      makeItem({ ingredientId: 'eggs', name: 'Large Eggs 12 ct', unit: 'dozen', unitPrice: 1.89, lineTotal: 1.89, pricedSize: { quantity: 12, unit: 'each' } }),
+    ] })
+    expect(selectWinner(spec, [a, b], noUser).winner!.storeName).toBe('B')
+  })
+
+  it('equal cost: the better price per unit wins before distance is considered', () => {
+    const spec = makeSpec({ id: 'eggs', displayName: 'large eggs', quantity: 1, unit: 'dozen' })
+    const a = makeStore({ storeName: 'A', distanceMiles: 1, items: [
+      makeItem({ ingredientId: 'eggs', name: 'Large Eggs 12 ct', unit: 'dozen', unitPrice: 2.5, lineTotal: 2.5, pricedSize: { quantity: 12, unit: 'each' } }),
+    ] })
+    const b = makeStore({ storeName: 'B', distanceMiles: 9, items: [
+      makeItem({ ingredientId: 'eggs', name: 'Large Eggs 18 ct', unit: 'dozen', unitPrice: 2.5, lineTotal: 2.5, pricedSize: { quantity: 18, unit: 'each' } }),
+    ] })
+    expect(selectWinner(spec, [a, b], noUser).winner!.storeName).toBe('B')
+  })
+
+  it('price per unit is the package price over the package size, also when more than one package is needed', () => {
+    const spec = makeSpec({ id: 'beef', displayName: 'ground beef', quantity: 2, unit: 'lb' })
+    const s = makeStore({ storeName: 'A', items: [
+      makeItem({ ingredientId: 'beef', name: 'Ground Beef 1 lb', unit: 'lb', quantity: 2, unitPrice: 5, lineTotal: 10, pricedSize: { quantity: 1, unit: 'lb' } }),
+    ] })
+    const w = selectWinner(spec, [s], noUser).winner!
+    expect(w.pricePerBase! * 453.592).toBeCloseTo(5, 2)
   })
 })

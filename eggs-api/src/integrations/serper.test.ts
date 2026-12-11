@@ -133,3 +133,24 @@ describe('SerperClient.onError — failures are reported, not just returned as e
     expect(errors).toEqual(['Serper shopping search failed: HTTP 402 {"message":"Not enough credits"}'])
   })
 })
+
+describe('SerperClient.web — find a retailer product page', () => {
+  it('posts to /search and returns organic links in order', async () => {
+    const f = vi.fn(async () => new Response(JSON.stringify({ organic: [
+      { link: 'https://www.tomthumb.com/shop/pd/signature-select-bread-100-percent-wheat-20-oz/960246829', title: 'Signature SELECT Bread 100% Wheat - 20 Oz', snippet: 's' },
+      { title: 'no link' },
+    ] }), { status: 200 })) as unknown as typeof fetch
+    const out = await new SerperClient('k', f).web('site:tomthumb.com Signature SELECT Bread 100% Whole Wheat 20 Oz')
+    expect(out).toEqual([{ url: 'https://www.tomthumb.com/shop/pd/signature-select-bread-100-percent-wheat-20-oz/960246829', title: 'Signature SELECT Bread 100% Wheat - 20 Oz', snippet: 's' }])
+    const [url, init] = (f as unknown as ReturnType<typeof vi.fn>).mock.calls[0]
+    expect(url).toBe('https://google.serper.dev/search')
+    expect(JSON.parse(init.body).q).toMatch(/^site:tomthumb\.com /)
+  })
+  it('reports a failure through onError and returns []', async () => {
+    const c = new SerperClient('k', vi.fn(async () => new Response('Not enough credits', { status: 400 })) as unknown as typeof fetch)
+    const errors: string[] = []
+    c.onError = m => errors.push(m)
+    expect(await c.web('x')).toEqual([])
+    expect(errors[0]).toMatch(/HTTP 400 Not enough credits/)
+  })
+})

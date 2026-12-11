@@ -12,6 +12,9 @@
  *    list contains a trigger word — never by default.
  */
 
+import type { TotalBasis } from '../types/index.js'
+import { basisSentence } from '../lib/plan-truth.js'
+
 // ── Pun-target words ─────────────────────────────────────────────────────────
 
 const PUN_TARGETS = new Set([
@@ -66,6 +69,11 @@ export interface NarrativeFacts {
   realCount: number
   /** Count of items with AI-estimated prices */
   estimatedCount: number
+  /**
+   * How much of the total rests on each kind of price (store feed, product
+   * page, Google Shopping listing, AI estimate) and what was not found.
+   */
+  basis?: TotalBasis
   /**
    * Lower-cased ingredient names used for humor detection.
    * Optional — omit to suppress humor hints entirely.
@@ -161,6 +169,10 @@ export function buildNarrativePrompt(facts: NarrativeFacts): string {
       'disparaging.'
   }
 
+  const estimateRule = facts.basis && facts.basis.ai_estimate.count > 0
+    ? '\n6. The total includes AI estimates. You MUST say so and give their amount exactly as stated in the plan facts.'
+    : ''
+
   return `You are the E.G.G.S. shopping agent. Write a 2–3 sentence summary of the shopping plan results below.
 
 STRICT RULES — you MUST follow these exactly:
@@ -168,7 +180,7 @@ STRICT RULES — you MUST follow these exactly:
 2. Always mention any unmatched items by name. Do not omit or gloss over them.
 3. Use the exact numbers provided — do not round or invent. Do not compute new dollar amounts (no sums, differences, savings or ranges); only quote amounts that appear below, each with the meaning given.
 4. Tone: warm, specific, honest.
-5. Write only the summary paragraph — no preamble, no subject line.${humorInstruction}
+5. Write only the summary paragraph — no preamble, no subject line.${estimateRule}${humorInstruction}
 
 Plan facts:
 - Items requested: ${requested}
@@ -177,7 +189,9 @@ Plan facts:
 - Stores searched:
 ${storeLines}
 - ${totalLine}
-- Prices: ${realCount} live (verified from store APIs or validated URLs); ${estimatedCount} estimated by AI`
+- Prices across all stores: ${realCount} from store price feeds or store-confirmed pages; ${estimatedCount} not confirmed for the store (website prices, Google Shopping listings and AI estimates)${
+    facts.basis ? `\n- Pre-tax make-up of the total, by where each price came from. ${basisSentence(facts.basis)}` : ''
+  }`
 }
 
 // ── fallbackNarrative ────────────────────────────────────────────────────────
@@ -199,9 +213,11 @@ export function fallbackNarrative(facts: NarrativeFacts): string {
       ? ` No match was found for: ${unmatchedNames.join(', ')}.`
       : ''
 
-  const pricesLine = `${realCount} live price${realCount !== 1 ? 's' : ''} from store APIs; ${estimatedCount} AI-estimated.`
+  const pricesLine = facts.basis
+    ? basisSentence(facts.basis)
+    : `${realCount} live price${realCount !== 1 ? 's' : ''} from store APIs; ${estimatedCount} AI-estimated.`
 
-  return `${matchLine}${unmatchedLine} ${pricesLine}`
+  return `${matchLine}${unmatchedLine} ${pricesLine}`.trim()
 }
 
 // ── ungroundedAmounts ────────────────────────────────────────────────────────
@@ -212,7 +228,9 @@ export function fallbackNarrative(facts: NarrativeFacts): string {
  * result means the narrative states a price the plan does not contain.
  */
 export function ungroundedAmounts(narrative: string, facts: NarrativeFacts): string[] {
-  const known = new Set<string>([facts.total, ...facts.stores.map(s => s.subtotal)].map(n => n.toFixed(2)))
+  const b = facts.basis
+  const basisAmounts = b ? [b.store_api.amount, b.product_page.amount, b.shopping_listing.amount, b.ai_estimate.amount] : []
+  const known = new Set<string>([facts.total, ...facts.stores.map(s => s.subtotal), ...basisAmounts].map(n => n.toFixed(2)))
   const found = narrative.match(/\$\s?\d[\d,]*(?:\.\d+)?/g) ?? []
   return found.filter(raw => {
     const n = Number(raw.replace(/[$,\s]/g, ''))

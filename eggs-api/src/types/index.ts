@@ -381,6 +381,49 @@ export interface StoreItem {
   verifiedAt?: number
   /** retailerStoreId the binding assertion confirmed, when provenance==='store_page_verified'. */
   verifiedStoreId?: string
+
+  // ── Accuracy batch 2026-12: what was matched, and how the cost was worked out ──
+  /** The store's own size text for the product ("12 ct / 24 oz"). */
+  sizeText?: string
+  /** Why this product counts as the requested item, in plain words. */
+  matchNote?: string
+  /** Variants the shopper did not ask for (organic, lactose free…). */
+  variants?: string[]
+  /** Packages needed to cover the requested amount (lineTotal = unitPrice × packages). */
+  packages?: number
+  /** False when the package size is unknown or can't be compared with the request (cost is for one package). */
+  amountComparable?: boolean
+  /** True when the package count rests on a typical weight per piece. */
+  amountApproximate?: boolean
+  /** How the amount was worked out, when the shopper should know (bigger pack, estimate). */
+  quantityNote?: string
+  /** Things to know about where this price came from. */
+  priceNotes?: string[]
+  /** The store or its page says the product is out of stock. */
+  outOfStock?: boolean
+  /** For notAvailable items: why, in plain words. */
+  notFoundReason?: string
+  /** For notAvailable items: the nearest product seen and why it is not a match. */
+  closestSeen?: { name: string; price: number; sizeText: string; reason: string; productUrl?: string }
+}
+
+/** Where a price comes from, as shown to the shopper. */
+export type PriceBasis = 'store_api' | 'product_page' | 'shopping_listing' | 'ai_estimate'
+
+/** How much of a total rests on each kind of price. */
+export interface TotalBasis {
+  store_api: { amount: number; count: number }
+  product_page: { amount: number; count: number }
+  shopping_listing: { amount: number; count: number }
+  ai_estimate: { amount: number; count: number }
+  /** Requested items with no price anywhere (not in the total). */
+  notFound: string[]
+}
+
+/** The limits a search ran under. Every value that differs by tier is listed. */
+export interface PlanLimits {
+  tier: 'free' | 'pro'
+  items: Array<{ label: string; yours: string; free: string; pro: string }>
 }
 
 export interface StorePlan {
@@ -416,6 +459,8 @@ export interface ShoppingPlan {
      * Absent on legacy plans written before M8.
      */
     specs?: import('./spec.js').ShoppableItemSpec[]
+    /** The limits this search ran under, per account tier (2026-12+). Shown to the user. */
+    limits?: PlanLimits
     /**
      * Backend diagnostics — size resolver, grader, ontology, and AI pass counters.
      * Populated on P3.1+ plans. Absent on legacy plans.
@@ -432,6 +477,14 @@ export interface ShoppingPlan {
     realPriceCount: number
     estimatedPriceCount: number
     narrative?: string
+    /** How much of the best-basket subtotal rests on each kind of price (2026-12+). */
+    totalBasis?: TotalBasis
+    /** The tax figure is an assumption, not a lookup. */
+    taxAssumption?: { rate: number; note: string }
+    /** Stores that were found but are not in this plan, and why. */
+    storesNotShown?: Array<{ storeName: string; reason: string }>
+    /** Plain-words notices about this plan (limits applied, price caveats). */
+    notices?: string[]
     /** P4.1: present when fewer stores were delivered than the user requested. */
     storeShortfall?: {
       requested: number

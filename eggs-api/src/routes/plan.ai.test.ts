@@ -246,13 +246,13 @@ const ing = { quantity: 2, unit: 'lb' }
 
 describe('applyDiscoveryResult', () => {
   it('store_page_verified → confidence real, proofUrl set, provenance + verifiedStoreId carried, lineTotal recomputed', () => {
-    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'HEB Chicken', productUrl: 'https://heb.com/p/1', provenance: 'store_page_verified', verifiedAt: 123, verifiedStoreId: '790' }
+    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'HEB Chicken', productUrl: 'https://heb.com/p/1', provenance: 'store_page_verified', verifiedAt: 123, notes: [], verifiedStoreId: '790' }
     const item = applyDiscoveryResult(baseItem(), d, wsStore, ing)
     expect(item).toMatchObject({ unitPrice: 4.98, confidence: 'real', provenance: 'store_page_verified', proofUrl: 'https://heb.com/p/1', shopUrl: 'https://heb.com/p/1', verifiedStoreId: '790', verifiedAt: 123 })
     expect(item.lineTotal).toBeGreaterThan(0)
   })
   it('page_verified_unbound → estimated_with_source, product link kept, no verifiedStoreId', () => {
-    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'HEB', productUrl: 'https://heb.com/p/1', provenance: 'page_verified_unbound', verifiedAt: 123 }
+    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'HEB', productUrl: 'https://heb.com/p/1', provenance: 'page_verified_unbound', verifiedAt: 123, notes: [] }
     const item = applyDiscoveryResult(baseItem(), d, wsStore, ing)
     expect(item.confidence).toBe('estimated_with_source')
     expect(item.shopUrl).toBe('https://heb.com/p/1')
@@ -260,7 +260,7 @@ describe('applyDiscoveryResult', () => {
     expect(item.verifiedStoreId).toBeUndefined()
   })
   it('shopping_index → estimated_with_source, NO proofUrl, search-landing shopUrl', () => {
-    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'HEB', productUrl: null, provenance: 'shopping_index', verifiedAt: 123 }
+    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'HEB', productUrl: null, provenance: 'shopping_index', verifiedAt: 123, notes: [] }
     const item = applyDiscoveryResult(baseItem(), d, wsStore, ing)
     expect(item.confidence).toBe('estimated_with_source')
     expect(item.proofUrl).toBeUndefined()
@@ -306,7 +306,7 @@ describe('dropApiCoveredAiStores', () => {
 describe('applyDiscoveryResult — name and size come from the product that was priced', () => {
   it('replaces the LLM item name and package size with the discovered product title and its size', () => {
     // LLM described a 1 lb pack; discovery priced a different 10 oz product.
-    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'H-E-B Organics Chunk Chicken Breast 10 oz', productUrl: 'https://heb.com/p/1', provenance: 'page_verified_unbound', verifiedAt: 123 }
+    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'H-E-B Organics Chunk Chicken Breast 10 oz', productUrl: 'https://heb.com/p/1', provenance: 'page_verified_unbound', verifiedAt: 123, notes: [] }
     const item = applyDiscoveryResult(baseItem(), d, wsStore, ing)
     expect(item.name).toBe('H-E-B Organics Chunk Chicken Breast 10 oz')
     expect(item.pricedSize).toEqual({ quantity: 10, unit: 'oz' })
@@ -314,7 +314,7 @@ describe('applyDiscoveryResult — name and size come from the product that was 
     expect(item.lineTotal).toBe(19.92)
   })
   it('leaves size unknown (null) rather than keeping the LLM size when the title has none', () => {
-    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'HEB Chicken Breast', productUrl: null, provenance: 'shopping_index', verifiedAt: 123 }
+    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'HEB Chicken Breast', productUrl: null, provenance: 'shopping_index', verifiedAt: 123, notes: [] }
     const item = applyDiscoveryResult(baseItem(), d, wsStore, ing)
     expect(item.name).toBe('HEB Chicken Breast')
     expect(item.pricedSize).toBeNull()

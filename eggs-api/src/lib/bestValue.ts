@@ -53,6 +53,8 @@ export interface WinnerResult {
   eligibleCandidates: Candidate[]    // for the swap selector
   allCandidates: Candidate[]         // for the per-store panels
   warning?: 'avoid_brand_lock_conflict' | 'all_avoided_fallback'
+  /** What the shopper asked for, in their own words and units ("1 loaf"). Set by the plan route (2026-12+). */
+  requested?: { name: string; quantity: number; unit: string }
 }
 
 // ─── Module-internal helpers ──────────────────────────────────────────────────
@@ -167,7 +169,11 @@ function buildCandidate(
   }
 
   // Direct pricePerBase (same base dimension)
-  const ppbResult = computePricePerBase(item.lineTotal, {
+  // Price per unit = price of ONE package over the size of one package.
+  // (lineTotal covers every package needed, so it overstated the unit price
+  // whenever more than one package was needed.)
+  const packagePrice = item.unitPrice > 0 ? item.unitPrice : item.lineTotal
+  const ppbResult = computePricePerBase(packagePrice, {
     qty: effectiveSize.quantity,
     unit: effectiveSize.unit,
   })
@@ -180,7 +186,7 @@ function buildCandidate(
     }
 
     // Base dimension mismatch — try countable fallback
-    const fallbackPpb = countableFallback(spec, effectiveSize, item.lineTotal)
+    const fallbackPpb = countableFallback(spec, effectiveSize, packagePrice)
     if (fallbackPpb !== null) {
       return { ...base, parsedSize: effectiveSize, pricePerBase: fallbackPpb }
     }
@@ -239,35 +245,46 @@ function effectiveScore(c: Candidate): number {
 
 /**
  * Sort eligible candidates by:
- *   1. Alignment score descending (higher is better)
- *   2. Within ±5 score band: pricePerBase ascending (cheaper wins)
- *   3. Within ±0.5 cent/g price band: nearest store (distanceMiles, Infinity when absent)
- *   4. Final tie-break: alphabetical storeName (case-insensitive, trimmed)
+ *   1. Alignment score descending; scores within ±5 count as the same band.
+ *   2. Candidates whose package size can be compared with the request come
+ *      before those whose size is unknown (their cost is for one package of
+ *      unknown size).
+ *   3. What the shopper pays for the requested amount (lineTotal), to the cent.
+ *   4. Price per unit (cheaper per gram / ml / each).
+ *   5. Nearest store (distanceMiles, Infinity when absent).
+ *   6. Alphabetical storeName (case-insensitive, trimmed).
+ *
+ * Until 2026-12 step 3 was "price per base unit within ±$0.005", which for a
+ * gallon of milk is a ±$18.90 band: nearly every price tied and distance picked
+ * the winner. Cost now decides before distance does.
  */
 function tieBreakSort(candidates: Candidate[]): Candidate[] {
   const SCORE_BAND = 5
-  const PRICE_BAND = 0.005   // 0.5 cents (absolute) in same units as pricePerBase
+  const cents = (n: number) => Math.round(n * 100)
+  // plan.ts records on each item whether its package size could be compared
+  // with the requested amount; older plans fall back to the unit check above.
+  const sizeKnown = (c: Candidate) =>
+    (c.item.amountComparable ?? (c.excludeReason === undefined)) ? 0 : 1
 
   return [...candidates].sort((a, b) => {
     const aScore = effectiveScore(a)
     const bScore = effectiveScore(b)
-
-    // Step 1: score band — if outside ±5, higher score wins
     if (Math.abs(aScore - bScore) > SCORE_BAND) return bScore - aScore
 
-    // Within same ±5 score band → fall through to price
-    const aPpb = Math.round(a.pricePerBase! * PPB_PRECISION) / PPB_PRECISION
-    const bPpb = Math.round(b.pricePerBase! * PPB_PRECISION) / PPB_PRECISION
+    if (sizeKnown(a) !== sizeKnown(b)) return sizeKnown(a) - sizeKnown(b)
 
-    // Step 2: price band — if outside ±0.5 cents, cheaper wins
-    if (Math.abs(aPpb - bPpb) > PRICE_BAND) return aPpb - bPpb
+    const aCost = cents(a.item.lineTotal)
+    const bCost = cents(b.item.lineTotal)
+    if (aCost !== bCost) return aCost - bCost
 
-    // Within same price band → distance
+    const aPpb = Math.round(a.pricePerBase! * PPB_PRECISION * 100) / (PPB_PRECISION * 100)
+    const bPpb = Math.round(b.pricePerBase! * PPB_PRECISION * 100) / (PPB_PRECISION * 100)
+    if (aPpb !== bPpb) return aPpb - bPpb
+
     const aDist = a.distanceMiles ?? Infinity
     const bDist = b.distanceMiles ?? Infinity
     if (aDist !== bDist) return aDist - bDist
 
-    // Step 4: alphabetical
     return a.storeName.toLowerCase().trim().localeCompare(b.storeName.toLowerCase().trim())
   })
 }
