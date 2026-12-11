@@ -168,3 +168,31 @@ describe('htmlToText', () => {
     expect(t).not.toContain('$1.00')
   })
 })
+
+describe('extractProductBlock — conditions the page attaches to the price', () => {
+  const TT_EGGS = `# Lucerne Farms Eggs Large - 12 Count
+
+Member PriceValid for orders through 12/17/2026
+
+Your Price $1.29 each $1.29 ea $1.99 Original Price $1.99
+
+Shopping Options for 76109 [Change ZIP](https://www.tomthumb.com/x)
+`
+  const product = { title: 'Lucerne Farms Eggs Large - 12 Count', variants: [{ price: { amount: 1.29 }, availability: { inStock: true } }] }
+
+  it('says which ZIP the page was priced for ("Shopping Options for 76109")', () => {
+    const r = extractProductBlock({ markdown: TT_EGGS, product }, 'Lucerne Farms Eggs Large - 12 Count')
+    expect(r.block?.price).toBe(1.29)
+    expect(r.locationNote).toMatch(/76109/)
+  })
+
+  it('says when the price is a member (loyalty) price', () => {
+    const r = extractProductBlock({ markdown: TT_EGGS, product }, 'Lucerne Farms Eggs Large - 12 Count')
+    expect(r.conditionNote).toMatch(/member price/i)
+  })
+
+  it('adds no member note when the page does not mention one', () => {
+    const r = extractProductBlock({ markdown: '# Lucerne Farms Eggs Large - 12 Count\n\n$1.99 each\n', product: null }, 'Lucerne Farms Eggs Large - 12 Count')
+    expect(r.conditionNote).toBeUndefined()
+  })
+})

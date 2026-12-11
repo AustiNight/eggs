@@ -119,6 +119,10 @@ export async function discoverPrice(
       let host = ''
       try { host = new URL(u).hostname.toLowerCase() } catch { /* not a URL */ }
       const onSite = domain ? host === domain || host.endsWith(`.${domain}`) || domain.endsWith(`.${host.replace(/^www\./, '')}`) : host.length > 0
+      if (onSite && !looksLikeProductPage(u)) {
+        trail.push(`The AI's source link ${u} is an aisle, category or search page, not a product page, so no price was read from it.`)
+        continue
+      }
       if (onSite) found.push({ url: u, title: '' })
       else trail.push(`The AI's source link ${u} is not on ${domain ?? store.banner}'s own site, so it was not used as a price source.`)
     }
@@ -208,6 +212,7 @@ export async function discoverPrice(
         notes.push(`Google Shopping listed ${money(index.candidate.price)}; the product page shows ${money(b.price)}. The page price is used.`)
       }
       if (block.locationNote) notes.push(block.locationNote)
+      if (block.conditionNote) notes.push(block.conditionNote)
       if (b.outOfStock) notes.push('The page says this product is out of stock.')
       const bound = assertStoreBinding(rawText, store)
       if (!bound) {

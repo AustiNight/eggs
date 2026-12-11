@@ -35,6 +35,8 @@ export interface ProductBlockResult {
   reason?: string
   /** Which location the page was showing prices for, when it says ("delivery to ZIP 20170"). */
   locationNote?: string
+  /** A condition the page attaches to the price (member / loyalty-card price). */
+  conditionNote?: string
 }
 
 export interface PageContent {
@@ -103,6 +105,8 @@ function jsonLdProduct(html: string): { title: string; price: number; outOfStock
 function locationNoteOf(text: string): string | undefined {
   const zip = /deliver(?:y|ing)\s+to\s*(\d{5})\b/i.exec(text)
   if (zip) return `The page was showing prices for delivery to ZIP ${zip[1]}.`
+  const opts = /shopping options for\s*(\d{5})\b/i.exec(text)
+  if (opts) return `The page was showing prices for ZIP ${opts[1]}.`
   const store = /(?:you'?re shopping|my store:?|your store:?)\s+([^!\n.]{2,60})/i.exec(text.replace(/[‘’]/g, "'"))
   if (store) return `The page was showing prices for store: ${store[1].trim()}.`
   return undefined
@@ -138,7 +142,18 @@ function firstPrice(blockText: string): { price: number; priceUnit?: string } | 
 export function extractProductBlock(page: PageContent, expectedTitle: string): ProductBlockResult {
   const text = page.markdown ?? (page.html ? htmlToText(page.html) : '')
   const locationNote = locationNoteOf(text)
-  const withLoc = <T extends object>(r: T): T & { locationNote?: string } => (locationNote ? { ...r, locationNote } : r)
+  const conditionNoteFor = (price: number): string | undefined => {
+    const at = text.indexOf(`$${price.toFixed(2)}`)
+    if (at < 0) return undefined
+    const before = text.slice(Math.max(0, at - 160), at)
+    return /member price|club price|with (?:card|membership|club card)|loyalty price|for u price/i.test(before)
+      ? 'The page shows this as a member price (loyalty account needed); the price without it may be higher.'
+      : undefined
+  }
+  const withLoc = <T extends ProductBlockResult>(r: T): T => {
+    const conditionNote = r.block ? conditionNoteFor(r.block.price) : undefined
+    return { ...r, ...(locationNote ? { locationNote } : {}), ...(conditionNote ? { conditionNote } : {}) }
+  }
 
   // 1. Structured product data: name and price in one object.
   const variant = page.product?.variants?.find(v => (v.price?.amount ?? 0) > 0)

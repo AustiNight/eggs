@@ -231,6 +231,16 @@ describe('discoverPrice — reach the product page and read name + price togethe
     expect(out.trail.join(' ')).toMatch(/instacart\.com.*not on heb\.com/)
   })
 
+  it('an AI source link that is an aisle or search page is not read as a product page', async () => {
+    const aisle = 'https://www.heb.com/shop/aisles/fruits-vegetables/fresh-fruits/bananas.html'
+    const scrape = vi.fn().mockResolvedValue({ markdown: BOUND_PAGE, statusCode: 200, sourceUrl: PRODUCT_URL })
+    const d = deps({ firecrawl: { scrape } })
+    const out = await discoverPrice({ ...REQ, knownUrls: [aisle] }, STORE, 'Dallas', d)
+    expect(scrape.mock.calls.map(c => c[0])).not.toContain(aisle)
+    expect(out.price?.productUrl).toBe(PRODUCT_URL)
+    expect(out.trail.join(' ')).toMatch(/aisles.*aisle, category or search page/)
+  })
+
   it('a clarified search query is used for searching while matching stays on the item name', async () => {
     const d = deps()
     await discoverPrice({ ...REQ, query: 'boneless chicken breast' }, STORE, 'Dallas', d)
