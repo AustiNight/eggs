@@ -348,9 +348,16 @@ export function buildDiscoveryDeps(
 }
 
 // ── AI: search all non-API stores for ALL ingredients (cache-first) ──────────
-type AiSearchResult = { stores: StorePlan[]; pass1Failed: boolean; pass2Failed: boolean }
+// failureReason carries the real cause (upstream error text / stop reason) so a
+// failed extended-store search is never just a silent boolean — it is persisted
+// on the plan and shown to the user.
+export type AiSearchResult = { stores: StorePlan[]; pass1Failed: boolean; pass2Failed: boolean; failureReason?: string }
 
-async function searchNonApiStores(
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+export async function searchNonApiStores(
   ingredients: IngredientLine[],
   body: PricePlanRequest,
   user: { avoid_stores?: string[]; avoid_brands?: string[]; default_location_label?: string | null; subscription_tier?: string } | null,
@@ -510,12 +517,12 @@ ${itemLines}`
     })
   } catch (err) {
     console.error('[searchNonApiStores pass1] provider.complete threw:', err instanceof Error ? err.message : err)
-    return { stores: [], pass1Failed: true, pass2Failed: false }
+    return { stores: [], pass1Failed: true, pass2Failed: false, failureReason: `Web research call failed: ${errText(err)}` }
   }
 
   if (!researchResult) {
     console.error('[searchNonApiStores pass1] provider returned no result')
-    return { stores: [], pass1Failed: true, pass2Failed: false }
+    return { stores: [], pass1Failed: true, pass2Failed: false, failureReason: 'Web research call returned no result' }
   }
 
   console.log('[searchNonApiStores pass1] stopReason:', researchResult.stopReason,
@@ -523,8 +530,13 @@ ${itemLines}`
     '| citations:', researchResult.citations?.length ?? 0)
 
   if (researchResult.content.length < 100) {
-    console.error('[searchNonApiStores pass1] research too short to format — aborting')
-    return { stores: [], pass1Failed: true, pass2Failed: false }
+    console.error('[searchNonApiStores pass1] research too short to format — aborting. stopReason:',
+      researchResult.stopReason, 'text:', researchResult.content)
+    return {
+      stores: [], pass1Failed: true, pass2Failed: false,
+      failureReason: `Web research returned almost no findings (stop_reason=${researchResult.stopReason ?? 'unknown'}, ` +
+        `${researchResult.content.length} chars, ${researchResult.citations?.length ?? 0} sources): "${researchResult.content}"`,
+    }
   }
 
   // ── Pass 2 — Format via forced tool call ───────────────────────────────────
@@ -565,12 +577,12 @@ Emit the shopping plan now via record_shopping_plan.`
     })
   } catch (err) {
     console.error('[searchNonApiStores pass2] provider.complete threw:', err instanceof Error ? err.message : err)
-    return { stores: [], pass1Failed: false, pass2Failed: true }
+    return { stores: [], pass1Failed: false, pass2Failed: true, failureReason: `Formatting call failed: ${errText(err)}` }
   }
 
   if (!formatResult) {
     console.error('[searchNonApiStores pass2] provider returned no result')
-    return { stores: [], pass1Failed: false, pass2Failed: true }
+    return { stores: [], pass1Failed: false, pass2Failed: true, failureReason: 'Formatting call returned no result' }
   }
 
   console.log('[searchNonApiStores pass2] stopReason:', formatResult.stopReason,
@@ -580,7 +592,10 @@ Emit the shopping plan now via record_shopping_plan.`
   if (!recordCall) {
     console.error('[searchNonApiStores pass2] model did not call record_shopping_plan despite forced tool_choice. Text preview:',
       formatResult.content)
-    return { stores: [], pass1Failed: false, pass2Failed: true }
+    return {
+      stores: [], pass1Failed: false, pass2Failed: true,
+      failureReason: `Formatting call did not return a structured plan (stop_reason=${formatResult.stopReason ?? 'unknown'})`,
+    }
   }
 
   const input = recordCall.input as { stores?: unknown[] } | null
@@ -671,6 +686,10 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
     })()
   }))
 
+  // Every source that fails on this plan is recorded here and returned in
+  // meta.diagnostics.sourceErrors — no source is dropped without saying so.
+  const sourceErrors: PlanDiagnostics['sourceErrors'] = []
+
   // ── Step 1: Direct API store discovery ───────────────────────────────────
   let krogerClient: KrogerClient | null = null
   let krogerLocations: KrogerLocation[] = []
@@ -683,7 +702,11 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
     )
     krogerLocations = await krogerClient
       .findNearbyLocations(body.location.lat, body.location.lng, body.settings.radiusMiles)
-      .catch(() => [])
+      .catch((err) => {
+        console.error('[plan] Kroger location lookup failed:', errText(err))
+        sourceErrors.push({ source: 'kroger', message: `Store lookup failed: ${errText(err)}` })
+        return []
+      })
   }
   const krogerPrimaryLocation = krogerLocations[0] ?? null
 
@@ -730,9 +753,11 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
 
   if (krogerSearchOutcome.status === 'rejected') {
     console.error('[plan] Kroger search rejected:', krogerSearchOutcome.reason)
+    sourceErrors.push({ source: 'kroger', message: `Price search failed: ${errText(krogerSearchOutcome.reason)}` })
   }
   if (walmartSearchOutcome.status === 'rejected') {
     console.error('[plan] Walmart search rejected:', walmartSearchOutcome.reason)
+    sourceErrors.push({ source: 'walmart', message: `Price search failed: ${errText(walmartSearchOutcome.reason)}` })
   }
   if (aiSearchOutcome.status === 'rejected') {
     console.error('[plan] AI search rejected:', aiSearchOutcome.reason)
@@ -751,6 +776,12 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
   )
   const aiPass1Failed = aiSearchResult ? aiSearchResult.pass1Failed : aiSearchOutcome.status === 'rejected'
   const aiPass2Failed = aiSearchResult ? aiSearchResult.pass2Failed : false
+  const aiFailureReason = aiSearchResult
+    ? aiSearchResult.failureReason
+    : `Web research crashed: ${errText((aiSearchOutcome as PromiseRejectedResult).reason)}`
+  if (aiPass1Failed || aiPass2Failed) {
+    sourceErrors.push({ source: 'web_research', message: aiFailureReason ?? 'Extended-store web research failed (no reason captured)' })
+  }
 
   // ── Ontology fallback diagnostics ────────────────────────────────────────
   const krogerFallbackUsed = krogerResult?.ontologyFallbackUsed ?? 0
@@ -768,6 +799,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
     ai: {
       pass1Failed: aiPass1Failed,
       pass2Failed: aiPass2Failed,
+      ...(aiFailureReason ? { failureReason: aiFailureReason } : {}),
       candidateCount: aiStorePlans.flatMap(s => s.items).length,
       proofUrlsValidated: 0,       // populated after validateUrls runs
       proofUrlsContentVerified: 0, // populated after verifyProductContent runs
@@ -789,6 +821,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
       broaderTermsSucceeded: totalFallbackSucceeded,
     },
     discovery: { serperQueries: 0, tavilyQueries: 0, firecrawlScrapes: 0, storeBound: 0, unbound: 0, indexOnly: 0, fallbackLlm: 0 },
+    sourceErrors,
   }
 
   console.log('[plan] results → kroger items:', krogerResult ? Object.keys(krogerResult.items).length : 'null',
@@ -1515,6 +1548,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
       requested: body.settings.maxStores,
       delivered: finalStores.length,
       reason: shortfallReason,
+      ...(aiFailureReason && shortfallReason !== 'no_additional_banners' ? { detail: aiFailureReason } : {}),
     }
   }
 

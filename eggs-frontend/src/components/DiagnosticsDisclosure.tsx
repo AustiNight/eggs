@@ -67,8 +67,9 @@ function prettySource(s: string): string {
 }
 
 function aiSummary(ai: PlanDiagnostics['ai']): string {
-  if (ai.pass1Failed) return `AI store research couldn't run on this plan.`
-  if (ai.pass2Failed) return `AI store research returned data but couldn't be formatted; falling back to direct-API stores.`
+  const why = ai.failureReason ? ` Reason: ${ai.failureReason}` : ''
+  if (ai.pass1Failed) return `AI store research couldn't run on this plan.${why}`
+  if (ai.pass2Failed) return `AI store research returned data but couldn't be formatted; only direct-API stores are shown.${why}`
   if (ai.candidateCount === 0) return `AI search didn't surface any additional candidates.`
   const verifNote = ai.proofUrlsValidated > 0
     ? ` ${ai.proofUrlsContentVerified} proof URLs verified${ai.proofUrlsContentRejected > 0 ? `, ${ai.proofUrlsContentRejected} rejected as mismatches` : ''}.`

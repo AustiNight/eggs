@@ -33,6 +33,12 @@ id = "248e56f0e8bf46ef94d7fb7e1011302d"
 binding = "SPEC_CACHE"
 id = "20c95052636d417f96f31294cdadd08b"
 
+# Workers Logs — keeps console output (incl. upstream error bodies from
+# Anthropic / Kroger / Walmart) queryable in the dashboard. Was off, which made
+# the 2026-12 "only Kroger + Walmart searched" failure undiagnosable after the fact.
+[observability]
+enabled = true
+
 [vars]
 FREE_MONTHLY_LIMIT = "3"
 SHOPPING_V2 = "true"

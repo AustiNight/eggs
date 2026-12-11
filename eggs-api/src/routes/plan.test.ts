@@ -35,6 +35,7 @@ vi.mock('../providers/index.js', () => ({
 }))
 
 import { getSupabase } from '../db/client.js'
+import { getProvider } from '../providers/index.js'
 import * as krogerMod from '../integrations/kroger.js'
 import plan, { computeLineTotal } from './plan.js'
 
@@ -398,5 +399,98 @@ describe('/api/price-plan — P3.1 diagnostics shape', () => {
     // Ontology: Kroger returned matches for both ingredients, so no fallback triggered.
     expect(diag.ontology.broaderTermsAttempted).toBe(0)
     expect(diag.ontology.broaderTermsSucceeded).toBe(0)
+  })
+})
+
+// ─── Source failures are visible, never silent ───────────────────────────────
+//
+// Regression (2026-12): the extended-store web research (pass 1) failed in
+// production and the plan only recorded `pass1Failed: true` — the upstream
+// error text was dropped, so nobody could tell why only Kroger + Walmart ran.
+// A failed source must carry its real reason on the plan.
+
+describe('/api/price-plan — failed sources carry their reason', () => {
+  const body = {
+    ingredients: [
+      { id: 'ing-1', name: 'chicken thighs', quantity: 2, unit: 'lb', category: 'protein', sources: [] },
+    ],
+    location: { lat: 32.78, lng: -96.8 },
+    settings: { radiusMiles: 10, maxStores: 5, includeDelivery: false, avoidStores: [], avoidBrands: [] },
+  }
+  const krogerHit = {
+    sku: 'sku-001', name: 'Kroger Chicken Thighs', brand: 'Kroger',
+    regularPrice: 5.49, promoPrice: null, productUrl: 'https://kroger.com/p/chicken-thighs', size: '2 lb',
+  }
+  async function run() {
+    const res = await makeApp().request(
+      '/', { method: 'POST', headers: SERVICE_HEADERS, body: JSON.stringify(body) }, BASE_ENV, MOCK_EXEC_CTX,
+    )
+    expect(res.status).toBe(200)
+    return await res.json() as ShoppingPlan
+  }
+
+  it('web research upstream error text reaches diagnostics, sourceErrors and the shortfall notice', async () => {
+    mockDb()
+    mockFindNearbyLocations.mockResolvedValue([FAKE_KROGER_LOCATION])
+    mockGetPriceForIngredient.mockResolvedValue(krogerHit)
+    const upstream = 'Anthropic API error 400: {"type":"error","error":{"type":"invalid_request_error","message":"web search is not enabled"}}'
+    vi.mocked(getProvider).mockReturnValueOnce({
+      complete: vi.fn()
+        .mockRejectedValueOnce(new Error(upstream))                               // pass 1 (research)
+        .mockResolvedValue({ content: 'Narrative.', citations: [] }),             // later calls
+    } as unknown as ReturnType<typeof getProvider>)
+
+    const data = await run()
+    const diag = data.meta.diagnostics as PlanDiagnostics
+    expect(diag.ai.pass1Failed).toBe(true)
+    expect(diag.ai.failureReason).toContain(upstream)
+    expect(diag.sourceErrors).toEqual([
+      { source: 'web_research', message: expect.stringContaining(upstream) },
+    ])
+    expect(data.summary.storeShortfall?.reason).toBe('ai_pass1_failed')
+    expect(data.summary.storeShortfall?.detail).toContain(upstream)
+  })
+
+  it('a research turn that ends with almost no text reports its stop reason and the text', async () => {
+    mockDb()
+    mockFindNearbyLocations.mockResolvedValue([FAKE_KROGER_LOCATION])
+    mockGetPriceForIngredient.mockResolvedValue(krogerHit)
+    vi.mocked(getProvider).mockReturnValueOnce({
+      complete: vi.fn().mockResolvedValue({ content: 'Let me search.', stopReason: 'pause_turn', citations: [] }),
+    } as unknown as ReturnType<typeof getProvider>)
+
+    const data = await run()
+    const diag = data.meta.diagnostics as PlanDiagnostics
+    expect(diag.ai.pass1Failed).toBe(true)
+    expect(diag.ai.failureReason).toContain('stop_reason=pause_turn')
+    expect(diag.ai.failureReason).toContain('Let me search.')
+  })
+
+  it('a Kroger store-lookup failure is reported instead of silently dropping Kroger', async () => {
+    mockDb()
+    mockFindNearbyLocations.mockRejectedValue(new Error('Kroger token 401'))
+
+    const data = await run()
+    const diag = data.meta.diagnostics as PlanDiagnostics
+    expect(diag.sourceErrors).toContainEqual({ source: 'kroger', message: 'Store lookup failed: Kroger token 401' })
+  })
+
+  it('sourceErrors is empty when every configured source ran', async () => {
+    mockDb()
+    mockFindNearbyLocations.mockResolvedValue([FAKE_KROGER_LOCATION])
+    mockGetPriceForIngredient.mockResolvedValue(krogerHit)
+    const research = 'Store: Tom Thumb\n' + '- ing-1 | Chicken Thighs | $4.99 | https://tomthumb.com/p/1 | FETCHED:no\n'.repeat(3)
+    vi.mocked(getProvider).mockReturnValueOnce({
+      complete: vi.fn()
+        .mockResolvedValueOnce({ content: research, stopReason: 'end_turn', citations: [] })
+        .mockResolvedValueOnce({ content: '', stopReason: 'tool_use', toolCalls: [{ id: 't1', name: 'record_shopping_plan', input: { stores: [] } }] })
+        .mockResolvedValue({ content: 'Narrative.', citations: [] }),
+    } as unknown as ReturnType<typeof getProvider>)
+
+    const data = await run()
+    const diag = data.meta.diagnostics as PlanDiagnostics
+    expect(diag.ai.pass1Failed).toBe(false)
+    expect(diag.ai.failureReason).toBeUndefined()
+    expect(diag.sourceErrors).toEqual([])
   })
 })

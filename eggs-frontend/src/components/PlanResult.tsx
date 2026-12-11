@@ -20,6 +20,7 @@ import CostBreakdownChart, { type StoreTotal } from './CostBreakdownChart'
 import PerStorePanels from './PerStorePanels'
 import VerifiedTotals from './VerifiedTotals'
 import DiagnosticsDisclosure from './DiagnosticsDisclosure'
+import SourceErrorsNotice from './SourceErrorsNotice'
 
 interface PlanResultProps {
   plan: ShoppingPlan
@@ -192,6 +193,9 @@ function BestBasketView({ plan, winners, onReset, eventId, getToken }: BestBaske
           })()}
         </div>
       )}
+
+      {/* Failed sources — every source that errored on this plan, with its reason */}
+      <SourceErrorsNotice diagnostics={plan.meta.diagnostics} />
 
       {/* Best basket list */}
       <div>

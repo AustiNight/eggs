@@ -21,6 +21,8 @@ export interface PlanDiagnostics {
   ai: {
     pass1Failed: boolean
     pass2Failed: boolean
+    /** Real cause when the extended-store research failed (absent on older plans). */
+    failureReason?: string
     candidateCount: number
     proofUrlsValidated: number
     proofUrlsContentVerified: number
@@ -50,6 +52,8 @@ export interface PlanDiagnostics {
     indexOnly: number
     fallbackLlm: number
   }
+  /** Every source that failed on this plan, with the upstream reason (absent on older plans). */
+  sourceErrors?: Array<{ source: 'kroger' | 'walmart' | 'web_research'; message: string }>
 }
 
 export interface Candidate {
@@ -252,6 +256,8 @@ export interface ShoppingPlan {
       requested: number
       delivered: number
       reason: 'no_additional_banners' | 'ai_pass1_failed' | 'ai_pass2_failed'
+      /** Real cause of an AI failure (absent on older plans). */
+      detail?: string
     }
   }
   /** Per-item best-value winners — present on M9+ SHOPPING_V2 plans. */

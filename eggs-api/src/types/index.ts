@@ -79,6 +79,8 @@ export interface PlanDiagnostics {
     pass1Failed: boolean
     /** true when pass-2 (format) threw or returned no result */
     pass2Failed: boolean
+    /** the real cause when pass 1 or pass 2 failed (upstream error text / stop reason) */
+    failureReason?: string
     /** total AI-store items across all stores (aiStorePlans.flatMap(s=>s.items).length) */
     candidateCount: number
     /** HEAD-validated proofUrls (validateUrls set size) */
@@ -125,6 +127,11 @@ export interface PlanDiagnostics {
     /** items where discovery found nothing and the LLM result stood */
     fallbackLlm: number
   }
+  /**
+   * Every source that failed on this plan, with the upstream reason. Empty when
+   * all configured sources ran. Sources: 'kroger' | 'walmart' | 'web_research'.
+   */
+  sourceErrors: Array<{ source: 'kroger' | 'walmart' | 'web_research'; message: string }>
 }
 
 // ─── AlignmentGrade — LLM candidate grader output (P2.7) ─────────────────────
@@ -414,6 +421,8 @@ export interface ShoppingPlan {
       requested: number
       delivered: number
       reason: 'no_additional_banners' | 'ai_pass1_failed' | 'ai_pass2_failed'
+      /** the real cause when the reason is an AI failure — shown to the user */
+      detail?: string
     }
   }
   /**
