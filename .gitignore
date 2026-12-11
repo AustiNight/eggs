@@ -38,3 +38,4 @@ playwright/.auth/
 
 # Playwright MCP scratch output (screenshots, snapshots, console logs)
 .playwright-mcp/
+e2e/.auth/
