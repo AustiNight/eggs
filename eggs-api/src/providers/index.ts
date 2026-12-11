@@ -62,6 +62,13 @@ export interface CompletionResult {
   toolCalls?: ClientToolCall[]
   /** The model's stop reason, e.g. 'tool_use' when a client tool was invoked. */
   stopReason?: string
+  /**
+   * What the server-side web tools actually did on this call: how many searches
+   * and fetches ran, and every error a tool returned. Tool errors arrive inside
+   * an HTTP 200, so without this a blocked or disabled web tool looks like
+   * "the model found nothing".
+   */
+  serverTools?: { webSearches: number; webFetches: number; errors: string[] }
 }
 
 export interface ModelProvider {

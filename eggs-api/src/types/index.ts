@@ -81,6 +81,19 @@ export interface PlanDiagnostics {
     pass2Failed: boolean
     /** the real cause when pass 1 or pass 2 failed (upstream error text / stop reason) */
     failureReason?: string
+    /**
+     * What the web research call actually did: stop reason, how much text it
+     * wrote, how many web searches / page fetches ran, how many source URLs came
+     * back, and every error a web tool returned. Absent when the call itself threw.
+     */
+    research?: {
+      stopReason?: string
+      textChars: number
+      webSearches: number
+      webFetches: number
+      sources: number
+      toolErrors: string[]
+    }
     /** total AI-store items across all stores (aiStorePlans.flatMap(s=>s.items).length) */
     candidateCount: number
     /** HEAD-validated proofUrls (validateUrls set size) */

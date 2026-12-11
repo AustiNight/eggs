@@ -82,7 +82,7 @@ export class AnthropicProvider implements ModelProvider {
 
     const data = await response.json() as AnthropicResponse
 
-    const { text, citations, toolCalls } = extractContent(data.content)
+    const { text, citations, toolCalls, serverTools } = extractContent(data.content)
     let content = text
     // Only prepend '{' when we actually used prefill (no tools).
     if (!useToolMode && params.jsonMode) content = '{' + content
@@ -96,7 +96,8 @@ export class AnthropicProvider implements ModelProvider {
         outputTokens: data.usage.output_tokens
       },
       citations: citations.length > 0 ? citations : undefined,
-      toolCalls: toolCalls.length > 0 ? toolCalls : undefined
+      toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+      serverTools: useToolMode ? serverTools : undefined
     }
   }
 }
@@ -106,17 +107,35 @@ export class AnthropicProvider implements ModelProvider {
  * server-tool results, and collect client-tool calls the model made (for
  * structured output extraction).
  */
-function extractContent(blocks: ContentBlock[]): {
+export function extractContent(blocks: ContentBlock[]): {
   text: string
   citations: Citation[]
   toolCalls: ClientToolCall[]
+  serverTools: { webSearches: number; webFetches: number; errors: string[] }
 } {
   const texts: string[] = []
   const citationMap = new Map<string, Citation>()
   const toolCalls: ClientToolCall[] = []
+  const serverTools = { webSearches: 0, webFetches: 0, errors: [] as string[] }
 
   for (const block of blocks) {
     const type = (block as { type?: string }).type
+    if (type === 'server_tool_use') {
+      const name = (block as ServerToolUseBlock).name
+      if (name === 'web_search') serverTools.webSearches++
+      else if (name === 'web_fetch') serverTools.webFetches++
+    }
+    // A failed web tool returns an error OBJECT as its content (success is a
+    // list for search, a web_fetch_result for fetch). Record every one.
+    if (type === 'web_search_tool_result' || type === 'web_fetch_tool_result') {
+      const c = (block as { content?: unknown }).content
+      if (c && !Array.isArray(c) && typeof c === 'object') {
+        const e = c as { type?: string; error_code?: string }
+        if (typeof e.type === 'string' && e.type.endsWith('_error')) {
+          serverTools.errors.push(`${type === 'web_search_tool_result' ? 'web_search' : 'web_fetch'}: ${e.error_code ?? 'unknown error'}`)
+        }
+      }
+    }
     if (type === 'text') {
       texts.push((block as TextBlock).text)
     } else if (type === 'tool_use') {
@@ -148,6 +167,7 @@ function extractContent(blocks: ContentBlock[]): {
   return {
     text: texts.join(''),
     citations: Array.from(citationMap.values()),
-    toolCalls
+    toolCalls,
+    serverTools
   }
 }

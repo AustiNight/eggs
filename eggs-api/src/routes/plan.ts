@@ -382,7 +382,32 @@ export function buildDiscoveryDeps(
 // failureReason carries the real cause (upstream error text / stop reason) so a
 // failed extended-store search is never just a silent boolean — it is persisted
 // on the plan and shown to the user.
-export type AiSearchResult = { stores: StorePlan[]; pass1Failed: boolean; pass2Failed: boolean; failureReason?: string }
+export type AiResearchStats = NonNullable<PlanDiagnostics['ai']['research']>
+export type AiSearchResult = { stores: StorePlan[]; pass1Failed: boolean; pass2Failed: boolean; failureReason?: string; research?: AiResearchStats }
+
+/**
+ * The record_shopping_plan tool input should carry `stores` as an array. Claude
+ * sometimes sends the whole array as one JSON-encoded string instead (seen live
+ * 2026-12-11: a 7,344-character string, which crashed `.map`). Accept both; for
+ * anything else say exactly what arrived so the failure is explainable.
+ */
+export function coerceToolStores(input: unknown): { stores: unknown[]; problem?: string } {
+  const raw = (input as { stores?: unknown } | null)?.stores
+  if (Array.isArray(raw)) return { stores: raw }
+  if (raw === undefined || raw === null) return { stores: [], problem: 'the structured plan had no "stores" field' }
+  if (typeof raw === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (Array.isArray(parsed)) return { stores: parsed }
+      const nested = (parsed as { stores?: unknown } | null)?.stores
+      if (Array.isArray(nested)) return { stores: nested }
+      return { stores: [], problem: `"stores" was a JSON string that did not hold a list (${raw.length} chars): ${raw}` }
+    } catch (e) {
+      return { stores: [], problem: `"stores" was a string that is not valid JSON (${raw.length} chars, ${errText(e)}): ${raw}` }
+    }
+  }
+  return { stores: [], problem: `"stores" was a ${typeof raw}, not a list: ${JSON.stringify(raw)}` }
+}
 
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -556,15 +581,27 @@ ${itemLines}`
     return { stores: [], pass1Failed: true, pass2Failed: false, failureReason: 'Web research call returned no result' }
   }
 
+  const research: AiResearchStats = {
+    stopReason: researchResult.stopReason,
+    textChars: researchResult.content.length,
+    webSearches: researchResult.serverTools?.webSearches ?? 0,
+    webFetches: researchResult.serverTools?.webFetches ?? 0,
+    sources: researchResult.citations?.length ?? 0,
+    toolErrors: researchResult.serverTools?.errors ?? [],
+  }
   console.log('[searchNonApiStores pass1] stopReason:', researchResult.stopReason,
     '| text chars:', researchResult.content.length,
-    '| citations:', researchResult.citations?.length ?? 0)
+    '| citations:', researchResult.citations?.length ?? 0,
+    '| web searches:', research.webSearches, '| web fetches:', research.webFetches,
+    '| tool errors:', JSON.stringify(research.toolErrors),
+    '| usage:', JSON.stringify(researchResult.usage))
+  console.log('[searchNonApiStores pass1] research text:', researchResult.content)
 
   if (researchResult.content.length < 100) {
     console.error('[searchNonApiStores pass1] research too short to format — aborting. stopReason:',
       researchResult.stopReason, 'text:', researchResult.content)
     return {
-      stores: [], pass1Failed: true, pass2Failed: false,
+      stores: [], pass1Failed: true, pass2Failed: false, research,
       failureReason: `Web research returned almost no findings (stop_reason=${researchResult.stopReason ?? 'unknown'}, ` +
         `${researchResult.content.length} chars, ${researchResult.citations?.length ?? 0} sources): "${researchResult.content}"`,
     }
@@ -608,12 +645,12 @@ Emit the shopping plan now via record_shopping_plan.`
     })
   } catch (err) {
     console.error('[searchNonApiStores pass2] provider.complete threw:', err instanceof Error ? err.message : err)
-    return { stores: [], pass1Failed: false, pass2Failed: true, failureReason: `Formatting call failed: ${errText(err)}` }
+    return { stores: [], pass1Failed: false, pass2Failed: true, research, failureReason: `Formatting call failed: ${errText(err)}` }
   }
 
   if (!formatResult) {
     console.error('[searchNonApiStores pass2] provider returned no result')
-    return { stores: [], pass1Failed: false, pass2Failed: true, failureReason: 'Formatting call returned no result' }
+    return { stores: [], pass1Failed: false, pass2Failed: true, research, failureReason: 'Formatting call returned no result' }
   }
 
   console.log('[searchNonApiStores pass2] stopReason:', formatResult.stopReason,
@@ -624,14 +661,22 @@ Emit the shopping plan now via record_shopping_plan.`
     console.error('[searchNonApiStores pass2] model did not call record_shopping_plan despite forced tool_choice. Text preview:',
       formatResult.content)
     return {
-      stores: [], pass1Failed: false, pass2Failed: true,
+      stores: [], pass1Failed: false, pass2Failed: true, research,
       failureReason: `Formatting call did not return a structured plan (stop_reason=${formatResult.stopReason ?? 'unknown'})`,
     }
   }
 
-  const input = recordCall.input as { stores?: unknown[] } | null
-  const rawStores = input?.stores ?? []
-  console.log('[searchNonApiStores pass2] record_shopping_plan returned', rawStores.length, 'stores')
+  const coerced = coerceToolStores(recordCall.input)
+  if (coerced.problem) {
+    console.error('[searchNonApiStores pass2] unusable record_shopping_plan input:', coerced.problem)
+    return {
+      stores: [], pass1Failed: false, pass2Failed: true, research,
+      failureReason: `Formatting call returned a plan the app could not read: ${coerced.problem}`,
+    }
+  }
+  const rawStores = coerced.stores
+  console.log('[searchNonApiStores pass2] record_shopping_plan returned', rawStores.length, 'stores',
+    typeof (recordCall.input as { stores?: unknown } | null)?.stores === 'string' ? '(sent as a JSON string; parsed)' : '')
 
   // Apply per-item validation + pricedSize normalization (M5) then cast to StorePlan[].
   const stores = rawStores.map((rawStore) => {
@@ -651,7 +696,7 @@ Emit the shopping plan now via record_shopping_plan.`
     }
   }
 
-  return { stores, pass1Failed: false, pass2Failed: false }
+  return { stores, pass1Failed: false, pass2Failed: false, research }
 }
 
 // ── KV cache: bulk read + bulk write ─────────────────────────────────────────
@@ -813,6 +858,13 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
   if (aiPass1Failed || aiPass2Failed) {
     sourceErrors.push({ source: 'web_research', message: aiFailureReason ?? 'Extended-store web research failed (no reason captured)' })
   }
+  // Web tool errors come back inside a successful response; show each one.
+  if (aiSearchResult?.research?.toolErrors.length) {
+    sourceErrors.push({
+      source: 'web_research',
+      message: `Web tools reported errors during research: ${aiSearchResult.research.toolErrors.join('; ')}`,
+    })
+  }
 
   // ── Ontology fallback diagnostics ────────────────────────────────────────
   const krogerFallbackUsed = krogerResult?.ontologyFallbackUsed ?? 0
@@ -831,6 +883,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
       pass1Failed: aiPass1Failed,
       pass2Failed: aiPass2Failed,
       ...(aiFailureReason ? { failureReason: aiFailureReason } : {}),
+      ...(aiSearchResult?.research ? { research: aiSearchResult.research } : {}),
       candidateCount: aiStorePlans.flatMap(s => s.items).length,
       proofUrlsValidated: 0,       // populated after validateUrls runs
       proofUrlsContentVerified: 0, // populated after verifyProductContent runs

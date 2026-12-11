@@ -12,7 +12,9 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { validateAndNormalizeAiItems, applyDiscoveryResult, sizeFromTitle, downgradeUnverified } from './plan.js'
+import { validateAndNormalizeAiItems, applyDiscoveryResult, sizeFromTitle, downgradeUnverified, coerceToolStores, searchNonApiStores } from './plan.js'
+import { extractContent } from '../providers/anthropic.js'
+import type { CompletionResult, ModelProvider } from '../providers/index.js'
 import type { StoreItem, StoreIdentity } from '../types/index.js'
 import type { DiscoveredPrice } from '../lib/price-discovery.js'
 
@@ -330,5 +332,106 @@ describe('sizeFromTitle', () => {
   it('returns null when the title states no size', () => {
     expect(sizeFromTitle('HEB Chicken Breast')).toBeNull()
     expect(sizeFromTitle('2% Reduced Fat Milk')).toBeNull()
+  })
+})
+
+
+// ── Live failure 2026-12-11: pass 2 sent `stores` as one JSON string ─────────
+// Plan 7a2fc829: "Web research crashed: rawStores.map is not a function".
+// Worker log: "record_shopping_plan returned 7344 stores" (a string's length).
+
+describe('coerceToolStores', () => {
+  const store = { storeName: 'Tom Thumb', storeBanner: 'Tom Thumb', items: [] }
+  it('passes a real array through', () => {
+    expect(coerceToolStores({ stores: [store] })).toEqual({ stores: [store] })
+  })
+  it('parses stores sent as a JSON-encoded string', () => {
+    expect(coerceToolStores({ stores: JSON.stringify([store]) })).toEqual({ stores: [store] })
+  })
+  it('parses a JSON string that wraps the list in { stores }', () => {
+    expect(coerceToolStores({ stores: JSON.stringify({ stores: [store] }) })).toEqual({ stores: [store] })
+  })
+  it('reports the full text when the string is not JSON', () => {
+    const r = coerceToolStores({ stores: 'Tom Thumb, Sprouts' })
+    expect(r.stores).toEqual([])
+    expect(r.problem).toContain('not valid JSON')
+    expect(r.problem).toContain('Tom Thumb, Sprouts')
+  })
+  it('reports a missing stores field and a non-list value', () => {
+    expect(coerceToolStores({}).problem).toContain('no "stores" field')
+    expect(coerceToolStores(null).problem).toContain('no "stores" field')
+    expect(coerceToolStores({ stores: 7 }).problem).toContain('number')
+  })
+})
+
+describe('searchNonApiStores — pass 2 sends stores as a JSON string', () => {
+  const researchText = 'Store: Tom Thumb\n' + '- ing-1 | Large Eggs 12 ct | $3.49 | https://www.tomthumb.com/p/eggs | FETCHED:yes\n'.repeat(3)
+  const storeJson = [{
+    storeName: 'Tom Thumb', storeBanner: 'Tom Thumb', storeType: 'physical', priceSource: 'ai_estimated',
+    items: [{ ingredientId: 'ing-1', name: 'Large Eggs 12 ct', quantity: 1, unit: 'dozen', unitPrice: 3.49, lineTotal: 3.49,
+      confidence: 'real', proofUrl: 'https://www.tomthumb.com/p/eggs', isLoyaltyPrice: false, pricedSize: { quantity: 1, unit: 'dozen' } }],
+    subtotal: 3.49, estimatedTax: 0.29, grandTotal: 3.78,
+  }]
+  function fakeProvider(pass2Stores: unknown): ModelProvider {
+    let call = 0
+    return {
+      async complete(): Promise<CompletionResult> {
+        call++
+        if (call === 1) {
+          return {
+            content: researchText, model: 'm', usage: { inputTokens: 1, outputTokens: 1 }, stopReason: 'end_turn',
+            citations: [{ url: 'https://www.tomthumb.com/p/eggs' }],
+            serverTools: { webSearches: 2, webFetches: 1, errors: ['web_fetch: url_not_accessible'] },
+          }
+        }
+        return {
+          content: '', model: 'm', usage: { inputTokens: 1, outputTokens: 1 }, stopReason: 'tool_use',
+          toolCalls: [{ id: 't1', name: 'record_shopping_plan', input: { stores: pass2Stores } }],
+        }
+      },
+    }
+  }
+  const ingredients = [{ id: 'ing-1', name: 'large eggs', quantity: 1, unit: 'dozen' }] as never
+  const body = { location: { lat: 32.78, lng: -96.8 }, settings: { radiusMiles: 10, maxStores: 3, includeDelivery: false } } as never
+
+  it('returns the stores instead of crashing, and reports what the research did', async () => {
+    const r = await searchNonApiStores(ingredients, body, null, fakeProvider(JSON.stringify(storeJson)) as never, ['Kroger', 'Walmart'])
+    expect(r.pass1Failed).toBe(false)
+    expect(r.pass2Failed).toBe(false)
+    expect(r.stores.map(s => s.storeBanner)).toEqual(['Tom Thumb'])
+    expect(r.stores[0].items[0].unitPrice).toBe(3.49)
+    expect(r.research).toEqual({
+      stopReason: 'end_turn', textChars: researchText.length, webSearches: 2, webFetches: 1, sources: 1,
+      toolErrors: ['web_fetch: url_not_accessible'],
+    })
+  })
+
+  it('an unreadable plan is a pass-2 failure with the real reason, not a pass-1 crash', async () => {
+    const r = await searchNonApiStores(ingredients, body, null, fakeProvider('not json at all') as never, [])
+    expect(r.stores).toEqual([])
+    expect(r.pass1Failed).toBe(false)
+    expect(r.pass2Failed).toBe(true)
+    expect(r.failureReason).toContain('not valid JSON')
+    expect(r.failureReason).toContain('not json at all')
+  })
+})
+
+describe('anthropic extractContent — web tool activity and errors', () => {
+  it('counts searches and fetches and records tool errors returned inside a 200', () => {
+    const r = extractContent([
+      { type: 'server_tool_use', id: 's1', name: 'web_search', input: {} },
+      { type: 'web_search_tool_result', tool_use_id: 's1', content: [{ type: 'web_search_result', url: 'https://a.example/x', title: 'A' }] },
+      { type: 'server_tool_use', id: 's2', name: 'web_search', input: {} },
+      { type: 'web_search_tool_result', tool_use_id: 's2', content: { type: 'web_search_tool_result_error', error_code: 'max_uses_exceeded' } },
+      { type: 'server_tool_use', id: 'f1', name: 'web_fetch', input: {} },
+      { type: 'web_fetch_tool_result', tool_use_id: 'f1', content: { type: 'web_fetch_tool_result_error', error_code: 'url_not_accessible' } },
+      { type: 'text', text: 'done' },
+    ])
+    expect(r.text).toBe('done')
+    expect(r.citations).toEqual([{ url: 'https://a.example/x', title: 'A' }])
+    expect(r.serverTools).toEqual({
+      webSearches: 2, webFetches: 1,
+      errors: ['web_search: max_uses_exceeded', 'web_fetch: url_not_accessible'],
+    })
   })
 })

@@ -23,6 +23,15 @@ export interface PlanDiagnostics {
     pass2Failed: boolean
     /** Real cause when the extended-store research failed (absent on older plans). */
     failureReason?: string
+    /** What the web research call actually did (absent on older plans). */
+    research?: {
+      stopReason?: string
+      textChars: number
+      webSearches: number
+      webFetches: number
+      sources: number
+      toolErrors: string[]
+    }
     candidateCount: number
     proofUrlsValidated: number
     proofUrlsContentVerified: number
