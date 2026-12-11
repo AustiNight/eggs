@@ -482,7 +482,7 @@ describe('/api/price-plan — failed sources carry their reason', () => {
     const research = 'Store: Tom Thumb\n' + '- ing-1 | Chicken Thighs | $4.99 | https://tomthumb.com/p/1 | FETCHED:no\n'.repeat(3)
     vi.mocked(getProvider).mockReturnValueOnce({
       complete: vi.fn()
-        .mockResolvedValueOnce({ content: research, stopReason: 'end_turn', citations: [] })
+        .mockResolvedValueOnce({ content: research, stopReason: 'end_turn', citations: [], serverTools: { webSearches: 3, webFetches: 0, errors: [] } })
         .mockResolvedValueOnce({ content: '', stopReason: 'tool_use', toolCalls: [{ id: 't1', name: 'record_shopping_plan', input: { stores: [] } }] })
         .mockResolvedValue({ content: 'Narrative.', citations: [] }),
     } as unknown as ReturnType<typeof getProvider>)
@@ -492,5 +492,28 @@ describe('/api/price-plan — failed sources carry their reason', () => {
     expect(diag.ai.pass1Failed).toBe(false)
     expect(diag.ai.failureReason).toBeUndefined()
     expect(diag.sourceErrors).toEqual([])
+  })
+
+  // Live 2026-12-11 (plan c01d0929): the research step answered without one
+  // web search. That must be visible, not look like a clean run.
+  it('reports a research step that ran no web searches and opened no pages', async () => {
+    mockDb()
+    mockFindNearbyLocations.mockResolvedValue([FAKE_KROGER_LOCATION])
+    mockGetPriceForIngredient.mockResolvedValue(krogerHit)
+    const text = 'I need to clarify the scope before proceeding. '.repeat(5)
+    vi.mocked(getProvider).mockReturnValueOnce({
+      complete: vi.fn()
+        .mockResolvedValueOnce({ content: text, stopReason: 'end_turn', citations: [], serverTools: { webSearches: 0, webFetches: 0, errors: [] } })
+        .mockResolvedValueOnce({ content: '', stopReason: 'tool_use', toolCalls: [{ id: 't1', name: 'record_shopping_plan', input: { stores: [] } }] })
+        .mockResolvedValue({ content: 'Narrative.', citations: [] }),
+    } as unknown as ReturnType<typeof getProvider>)
+
+    const data = await run()
+    const diag = data.meta.diagnostics as PlanDiagnostics
+    expect(diag.ai.research).toMatchObject({ webSearches: 0, webFetches: 0 })
+    expect(diag.sourceErrors).toEqual([{
+      source: 'web_research',
+      message: 'The web research step ran no web searches and opened no pages (stop_reason=end_turn), so it checked no other stores.',
+    }])
   })
 })

@@ -23,6 +23,8 @@ export interface PlanDiagnostics {
     pass2Failed: boolean
     /** Real cause when the extended-store research failed (absent on older plans). */
     failureReason?: string
+    /** Set when research was not attempted because the store count was already filled. */
+    skippedReason?: string
     /** What the web research call actually did (absent on older plans). */
     research?: {
       stopReason?: string

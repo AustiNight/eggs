@@ -94,6 +94,8 @@ export interface PlanDiagnostics {
       sources: number
       toolErrors: string[]
     }
+    /** set when research was not attempted because the user's store count was already filled by direct-API stores */
+    skippedReason?: string
     /** total AI-store items across all stores (aiStorePlans.flatMap(s=>s.items).length) */
     candidateCount: number
     /** HEAD-validated proofUrls (validateUrls set size) */

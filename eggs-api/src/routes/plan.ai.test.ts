@@ -435,3 +435,46 @@ describe('anthropic extractContent — web tool activity and errors', () => {
     })
   })
 })
+
+
+// ── Live root cause 2026-12-11 (plan c01d0929) ───────────────────────────────
+// excludeStores = ['Kroger Fresh Fare - Capitol Ave', 'Kroger', 'Walmart'] was
+// counted as 3 stores, so a default 3-store search told the model
+// "Additional stores you must find via research: 0" and it searched nothing.
+
+describe('searchNonApiStores — additional-store count', () => {
+  const ingredients = [{ id: 'ing-1', name: 'large eggs', quantity: 1, unit: 'dozen' }] as never
+  const body = (maxStores: number) => ({ location: { lat: 32.78, lng: -96.8 }, settings: { radiusMiles: 10, maxStores, includeDelivery: false } }) as never
+  const aliases = ['Kroger Fresh Fare - Capitol Ave', 'Kroger', 'Walmart']
+  function capturing() {
+    const prompts: string[] = []
+    const provider: ModelProvider = {
+      async complete(params): Promise<CompletionResult> {
+        prompts.push(String(params.messages[0].content))
+        return { content: '', model: 'm', usage: { inputTokens: 1, outputTokens: 1 }, stopReason: 'end_turn' }
+      },
+    }
+    return { prompts, provider }
+  }
+
+  it('3 stores wanted, Kroger + Walmart covered (3 aliases) → asks for 1 more store, not 0', async () => {
+    const { prompts, provider } = capturing()
+    await searchNonApiStores(ingredients, body(3), null, provider as never, aliases, 2)
+    expect(prompts[0]).toContain('Additional stores you must find via research: 1.')
+  })
+
+  it('without an explicit count, aliases of one banner are still counted once', async () => {
+    const { prompts, provider } = capturing()
+    await searchNonApiStores(ingredients, body(3), null, provider as never, ['Kroger', 'Kroger', 'Walmart'])
+    expect(prompts[0]).toContain('Additional stores you must find via research: 1.')
+  })
+
+  it('store count already filled → no model call, and a stated reason', async () => {
+    const { prompts, provider } = capturing()
+    const r = await searchNonApiStores(ingredients, body(2), null, provider as never, aliases, 2)
+    expect(prompts).toHaveLength(0)
+    expect(r.pass1Failed).toBe(false)
+    expect(r.pass2Failed).toBe(false)
+    expect(r.skippedReason).toContain('already filled')
+  })
+})

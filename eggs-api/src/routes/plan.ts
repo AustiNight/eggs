@@ -383,7 +383,11 @@ export function buildDiscoveryDeps(
 // failed extended-store search is never just a silent boolean — it is persisted
 // on the plan and shown to the user.
 export type AiResearchStats = NonNullable<PlanDiagnostics['ai']['research']>
-export type AiSearchResult = { stores: StorePlan[]; pass1Failed: boolean; pass2Failed: boolean; failureReason?: string; research?: AiResearchStats }
+export type AiSearchResult = {
+  stores: StorePlan[]; pass1Failed: boolean; pass2Failed: boolean; failureReason?: string; research?: AiResearchStats
+  /** Set when research was not attempted because the user's store count was already filled. */
+  skippedReason?: string
+}
 
 /**
  * The record_shopping_plan tool input should carry `stores` as an array. Claude
@@ -418,8 +422,23 @@ export async function searchNonApiStores(
   body: PricePlanRequest,
   user: { avoid_stores?: string[]; avoid_brands?: string[]; default_location_label?: string | null; subscription_tier?: string } | null,
   provider: ReturnType<typeof getProvider>,
-  excludeStores: string[]
+  excludeStores: string[],
+  /**
+   * How many distinct stores the direct APIs cover. NOT excludeStores.length:
+   * that list holds aliases (a Kroger store name AND "Kroger"), and counting
+   * aliases told the model "Additional stores you must find via research: 0"
+   * on every default 3-store search with Kroger + Walmart (live 2026-12-11),
+   * so it never searched.
+   */
+  apiStoreCount: number = new Set(excludeStores.map(s => normalizeBanner(s)).filter(Boolean)).size
 ): Promise<AiSearchResult> {
+  const additionalStores = Math.max(0, body.settings.maxStores - apiStoreCount)
+  if (additionalStores === 0) {
+    // The user's own store count is already filled by the direct-API stores.
+    // Nothing to research; say so instead of making a call that finds nothing.
+    console.log('[searchNonApiStores] skipped: maxStores', body.settings.maxStores, '<= direct-API stores', apiStoreCount)
+    return { stores: [], pass1Failed: false, pass2Failed: false, skippedReason: `Your store count (${body.settings.maxStores}) is already filled by the ${apiStoreCount} directly connected ${apiStoreCount === 1 ? 'store' : 'stores'}, so no other stores were researched. Raise "max stores" to compare more.` }
+  }
   const avoidStores = [...(body.settings.avoidStores ?? []), ...(user?.avoid_stores ?? [])]
   const avoidBrands = [...(body.settings.avoidBrands ?? []), ...(user?.avoid_brands ?? [])]
   const addressLine = user?.default_location_label
@@ -556,7 +575,7 @@ Do NOT emit JSON. Just plain-text per-store findings.`,
 Search radius: ${body.settings.radiusMiles} miles
 Stores covered by direct API search (already complete, do NOT research): ${excludeStores.length === 0 ? 'none' : excludeStores.join(', ')}.
 The user wants ${body.settings.maxStores} total stores compared.
-Additional stores you must find via research: ${Math.max(0, body.settings.maxStores - excludeStores.length)}.
+Additional stores you must find via research: ${additionalStores}.
 If fewer than that many distinct grocery banners exist within the chef's radius, return ONLY the real ones — never invent banners. Quality > quantity.
 Include delivery options: ${body.settings.includeDelivery}
 ${avoidStores.length ? `DO NOT include these stores: ${avoidStores.join(', ')}` : ''}
@@ -824,7 +843,8 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
     walmartClient
       ? searchWalmart(ingredients, walmartClient, offTaxonomyClient, walmartZip)
       : Promise.resolve(null),
-    searchNonApiStores(ingredients, body, user, provider, apiCoveredStores)
+    searchNonApiStores(ingredients, body, user, provider, apiCoveredStores,
+      (krogerPrimaryLocation ? 1 : 0) + (walmartClient ? 1 : 0))
   ])
 
   if (krogerSearchOutcome.status === 'rejected') {
@@ -858,6 +878,15 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
   if (aiPass1Failed || aiPass2Failed) {
     sourceErrors.push({ source: 'web_research', message: aiFailureReason ?? 'Extended-store web research failed (no reason captured)' })
   }
+  // Research that ran no web search and fetched no page is not research: any
+  // other-store prices it produced are the model's own figures. Say so.
+  if (aiSearchResult?.research && aiSearchResult.research.webSearches === 0 && aiSearchResult.research.webFetches === 0
+      && !aiPass1Failed && !aiPass2Failed) {
+    sourceErrors.push({
+      source: 'web_research',
+      message: `The web research step ran no web searches and opened no pages (stop_reason=${aiSearchResult.research.stopReason ?? 'unknown'}), so it checked no other stores.`,
+    })
+  }
   // Web tool errors come back inside a successful response; show each one.
   if (aiSearchResult?.research?.toolErrors.length) {
     sourceErrors.push({
@@ -884,6 +913,7 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
       pass2Failed: aiPass2Failed,
       ...(aiFailureReason ? { failureReason: aiFailureReason } : {}),
       ...(aiSearchResult?.research ? { research: aiSearchResult.research } : {}),
+      ...(aiSearchResult?.skippedReason ? { skippedReason: aiSearchResult.skippedReason } : {}),
       candidateCount: aiStorePlans.flatMap(s => s.items).length,
       proofUrlsValidated: 0,       // populated after validateUrls runs
       proofUrlsContentVerified: 0, // populated after verifyProductContent runs
