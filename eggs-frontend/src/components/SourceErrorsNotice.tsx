@@ -12,6 +12,9 @@ const SOURCE_LABELS: Record<string, string> = {
   kroger: 'Kroger API',
   walmart: 'Walmart API',
   web_research: 'Other stores (web research)',
+  serper: 'Price check (Serper shopping index)',
+  tavily: 'Product page lookup (Tavily)',
+  firecrawl: 'Product page fetch (Firecrawl)',
 }
 
 interface Props {

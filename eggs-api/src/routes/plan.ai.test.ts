@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { validateAndNormalizeAiItems, applyDiscoveryResult, downgradeUnverified } from './plan.js'
+import { validateAndNormalizeAiItems, applyDiscoveryResult, sizeFromTitle, downgradeUnverified } from './plan.js'
 import type { StoreItem, StoreIdentity } from '../types/index.js'
 import type { DiscoveredPrice } from '../lib/price-discovery.js'
 
@@ -298,5 +298,37 @@ describe('dropApiCoveredAiStores', () => {
   it('no API stores → keeps everything', () => {
     const out = dropApiCoveredAiStores([mk('Kroger'), mk('Aldi')], [])
     expect(out).toHaveLength(2)
+  })
+})
+
+describe('applyDiscoveryResult — name and size come from the product that was priced', () => {
+  it('replaces the LLM item name and package size with the discovered product title and its size', () => {
+    // LLM described a 1 lb pack; discovery priced a different 10 oz product.
+    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'H-E-B Organics Chunk Chicken Breast 10 oz', productUrl: 'https://heb.com/p/1', provenance: 'page_verified_unbound', verifiedAt: 123 }
+    const item = applyDiscoveryResult(baseItem(), d, wsStore, ing)
+    expect(item.name).toBe('H-E-B Organics Chunk Chicken Breast 10 oz')
+    expect(item.pricedSize).toEqual({ quantity: 10, unit: 'oz' })
+    // 2 lb needed = 32 oz → 4 × 10 oz packs, not 2 × the LLM's 1 lb pack
+    expect(item.lineTotal).toBe(19.92)
+  })
+  it('leaves size unknown (null) rather than keeping the LLM size when the title has none', () => {
+    const d: DiscoveredPrice = { unitPrice: 4.98, productTitle: 'HEB Chicken Breast', productUrl: null, provenance: 'shopping_index', verifiedAt: 123 }
+    const item = applyDiscoveryResult(baseItem(), d, wsStore, ing)
+    expect(item.name).toBe('HEB Chicken Breast')
+    expect(item.pricedSize).toBeNull()
+    expect(item.lineTotal).toBe(4.98)
+  })
+})
+
+describe('sizeFromTitle', () => {
+  it('reads the stated package size from a product title', () => {
+    expect(sizeFromTitle('H-E-B Organics Chunk Chicken Breast 10 oz')).toEqual({ quantity: 10, unit: 'oz' })
+    expect(sizeFromTitle('Great Value Whole Milk, 1 gal')).toEqual({ quantity: 1, unit: 'gal' })
+    expect(sizeFromTitle('Simply Orange Juice 52 fl oz Bottle')).toEqual({ quantity: 52, unit: 'fl_oz' })
+    expect(sizeFromTitle('Kerrygold Butter 8oz')).toEqual({ quantity: 8, unit: 'oz' })
+  })
+  it('returns null when the title states no size', () => {
+    expect(sizeFromTitle('HEB Chicken Breast')).toBeNull()
+    expect(sizeFromTitle('2% Reduced Fat Milk')).toBeNull()
   })
 })

@@ -38,7 +38,7 @@ import { getShopUrl, normalizeBanner } from '../integrations/store-urls.js'
 import { validateUrls } from '../lib/url-validator.js'
 import { verifyProductContent } from '../lib/content-verifier.js'
 import type { StoreSearchResult } from '../integrations/StoreAdapter.js'
-import { buildNarrativePrompt, fallbackNarrative } from './plan-narrative.js'
+import { buildNarrativePrompt, fallbackNarrative, ungroundedAmounts } from './plan-narrative.js'
 import type { NarrativeFacts } from './plan-narrative.js'
 import { discoverPrice, type DiscoveredPrice, type DiscoveryDeps } from '../lib/price-discovery.js'
 import { SerperClient } from '../integrations/serper.js'
@@ -262,6 +262,19 @@ export function validateAndNormalizeAiItems(rawItems: unknown[]): StoreItem[] {
   }).filter((item): item is StoreItem => item !== null)
 }
 
+// Package size stated in a product title ("… Chicken Breast 10 oz", "Milk, 1 gal").
+// Returns the last "<number> <unit>" in the title that parses as a real unit;
+// null when the title states no size (unknown — never guessed).
+export function sizeFromTitle(title: string): { quantity: number; unit: CanonicalUnit } | null {
+  const matches = [...title.toLowerCase().matchAll(/(\d+(?:\.\d+)?)\s*-?\s*(fl\.?\s*oz|[a-z]+)\b/g)]
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const unitText = matches[i][2].replace(/\./g, '').replace(/\s+/g, ' ')
+    const parsed = parseSize(`${matches[i][1]} ${unitText}`)
+    if (parsed) return parsed
+  }
+  return null
+}
+
 // ── WS1 honesty contract: map a discovery result onto a StoreItem ────────────
 export function applyDiscoveryResult(
   item: StoreItem,
@@ -270,11 +283,20 @@ export function applyDiscoveryResult(
   ingredient: { quantity: number; unit: string } | undefined,
 ): StoreItem {
   const verified = d.provenance === 'store_page_verified'
+  // The price belongs to the product discovery found, which is not necessarily
+  // the product the LLM described. Name and package size must come from that
+  // same product — never pair a discovered price with the LLM's name/size.
+  // When the title carries no parseable size, pricedSize is null (unknown) and
+  // the size resolver gets a chance at it later; it is not guessed.
+  const name = d.productTitle.trim() || item.name
+  const pricedSize = d.productTitle.trim() ? sizeFromTitle(d.productTitle) : item.pricedSize
   const lineTotal = ingredient
-    ? computeLineTotal(d.unitPrice, ingredient, item.pricedSize)
+    ? computeLineTotal(d.unitPrice, ingredient, pricedSize)
     : Math.round(d.unitPrice * 100) / 100
   return {
     ...item,
+    name,
+    pricedSize,
     unitPrice: d.unitPrice,
     lineTotal,
     confidence: verified ? 'real' : 'estimated_with_source',
@@ -324,12 +346,21 @@ export function dropApiCoveredAiStores<T extends { storeBanner: string; storeBan
 export function buildDiscoveryDeps(
   env: HonoEnv['Bindings'],
   counters: PlanDiagnostics['discovery'],
+  onProviderError?: (source: 'serper' | 'tavily' | 'firecrawl', message: string) => void,
 ): DiscoveryDeps | null {
   if (!env.SERPER_API_KEY) return null
+  const serper = new SerperClient(env.SERPER_API_KEY)
+  const tavily = env.TAVILY_API_KEY ? new TavilyClient(env.TAVILY_API_KEY) : undefined
+  const firecrawl = env.FIRECRAWL_API_KEY ? new FirecrawlClient(env.FIRECRAWL_API_KEY) : undefined
+  if (onProviderError) {
+    serper.onError = m => onProviderError('serper', m)
+    if (tavily) tavily.onError = m => onProviderError('tavily', m)
+    if (firecrawl) firecrawl.onError = m => onProviderError('firecrawl', m)
+  }
   return {
-    serper: new SerperClient(env.SERPER_API_KEY),
-    tavily: env.TAVILY_API_KEY ? new TavilyClient(env.TAVILY_API_KEY) : undefined,
-    firecrawl: env.FIRECRAWL_API_KEY ? new FirecrawlClient(env.FIRECRAWL_API_KEY) : undefined,
+    serper,
+    tavily,
+    firecrawl,
     directFetch: async (url, headers) => {
       try {
         const controller = new AbortController()
@@ -1039,7 +1070,18 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
   // price upgrade (matches the "pro = unlimited" tier philosophy). The free cap
   // is cost protection only: overflow items still appear, just via the cheaper
   // LLM path. Skipped entirely when SERPER_API_KEY is absent.
-  const discoveryDeps = buildDiscoveryDeps(c.env, diagnostics.discovery)
+  // Provider failures (401 bad key, 402/429 out of credits, timeouts) are
+  // reported once per distinct message with a count — never swallowed.
+  const providerErrorCounts = new Map<string, { source: 'serper' | 'tavily' | 'firecrawl'; message: string; count: number }>()
+  const discoveryDeps = buildDiscoveryDeps(c.env, diagnostics.discovery, (source, message) => {
+    const k = `${source}::${message}`
+    const e = providerErrorCounts.get(k)
+    if (e) e.count++
+    else providerErrorCounts.set(k, { source, message, count: 1 })
+  })
+  if (!discoveryDeps && aiStorePlans.length > 0) {
+    sourceErrors.push({ source: 'serper', message: 'Price verification did not run: SERPER_API_KEY is not configured, so other-store prices are unverified AI estimates.' })
+  }
   const discoveredByKey = new Map<string, DiscoveredPrice>()
   if (discoveryDeps) {
     const isProDiscovery = user?.subscription_tier === 'pro'
@@ -1077,6 +1119,10 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
       }),
       DISCOVERY_CONCURRENCY,
     )
+  }
+
+  for (const e of providerErrorCounts.values()) {
+    sourceErrors.push({ source: e.source, message: e.count > 1 ? `${e.message} (${e.count} calls)` : e.message })
   }
 
   const cacheWrites: Array<{ banner: string; ingredient: IngredientLine; storeId?: string; value: CachedStoreItem }> = []
@@ -1477,8 +1523,10 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
         : s.priceSource === 'walmart_api' ? 'live Walmart API'
         : 'AI web search + URL validation',
       subtotal: s.subtotal,
+      itemsPriced: s.items.filter(i => !i.notAvailable).length,
     })),
     total,
+    totalKind: bestBasketTotal !== null ? 'best_basket' : 'all_stores',
     realCount,
     estimatedCount,
     ingredientNames: ingredients.map(i => i.name.toLowerCase()),
@@ -1496,6 +1544,13 @@ plan.post('/', requireAuthOrServiceKey, rateLimit, enforceFreeLimit, async (c) =
       jsonMode: false,
     })
     planNarrative = narrativeResult.content.trim()
+    // The summary is model-written: any dollar figure in it that is not one of
+    // the plan's own numbers is invented. Use the factual summary instead.
+    const invented = ungroundedAmounts(planNarrative, narrativeFacts)
+    if (invented.length > 0) {
+      console.warn('[plan] narrative contained amounts not in the plan facts:', invented, '| narrative:', planNarrative)
+      planNarrative = fallbackNarrative(narrativeFacts)
+    }
   } catch {
     planNarrative = fallbackNarrative(narrativeFacts)
   }

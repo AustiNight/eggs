@@ -122,3 +122,14 @@ describe('SerperClient.shopping', () => {
     })
   })
 })
+
+describe('SerperClient.onError — failures are reported, not just returned as empty', () => {
+  it('reports HTTP status and body on a non-ok response', async () => {
+    const fetchImpl = (async () => new Response('{"message":"Not enough credits"}', { status: 402 })) as unknown as typeof fetch
+    const client = new SerperClient('k', fetchImpl)
+    const errors: string[] = []
+    client.onError = m => errors.push(m)
+    expect(await client.shopping('eggs kroger')).toEqual([])
+    expect(errors).toEqual(['Serper shopping search failed: HTTP 402 {"message":"Not enough credits"}'])
+  })
+})

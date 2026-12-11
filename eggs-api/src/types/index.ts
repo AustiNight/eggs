@@ -129,9 +129,10 @@ export interface PlanDiagnostics {
   }
   /**
    * Every source that failed on this plan, with the upstream reason. Empty when
-   * all configured sources ran. Sources: 'kroger' | 'walmart' | 'web_research'.
+   * all configured sources ran. Sources: 'kroger' | 'walmart' | 'web_research' |
+   * 'serper' | 'tavily' | 'firecrawl'.
    */
-  sourceErrors: Array<{ source: 'kroger' | 'walmart' | 'web_research'; message: string }>
+  sourceErrors: Array<{ source: 'kroger' | 'walmart' | 'web_research' | 'serper' | 'tavily' | 'firecrawl'; message: string }>
 }
 
 // ─── AlignmentGrade — LLM candidate grader output (P2.7) ─────────────────────

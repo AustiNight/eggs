@@ -54,9 +54,14 @@ export interface NarrativeFacts {
   /** Display names of ingredients with NO match in ANY store */
   unmatchedNames: string[]
   /** Per-store summary rows */
-  stores: Array<{ name: string; source: string; subtotal: number }>
+  stores: Array<{ name: string; source: string; subtotal: number; itemsPriced?: number }>
   /** Plan total (post-tax) */
   total: number
+  /**
+   * What `total` is. 'best_basket' = the cheapest acceptable match per item,
+   * mixed across stores — NOT any single store's total. 'all_stores' = legacy sum.
+   */
+  totalKind?: 'best_basket' | 'all_stores'
   /** Count of items with confirmed live prices */
   realCount: number
   /** Count of items with AI-estimated prices */
@@ -126,8 +131,13 @@ export function buildNarrativePrompt(facts: NarrativeFacts): string {
   } = facts
 
   const storeLines = stores
-    .map(s => `  - ${s.name} (${s.source}, subtotal $${s.subtotal.toFixed(2)})`)
+    .map(s => `  - ${s.name} (${s.source}, pre-tax subtotal $${s.subtotal.toFixed(2)}${
+      s.itemsPriced !== undefined ? ` for the ${s.itemsPriced} of ${requested} items it had` : ''
+    })`)
     .join('\n')
+  const totalLine = facts.totalKind === 'best_basket'
+    ? `Best-basket total (with tax): $${total.toFixed(2)} — this is the best match per item mixed across the stores above. It is NOT the total at any single store; never attribute it to one store or call it "the lower option".`
+    : `Total (with tax): $${total.toFixed(2)}`
 
   const unmatchedLine =
     unmatchedNames.length > 0
@@ -156,7 +166,7 @@ export function buildNarrativePrompt(facts: NarrativeFacts): string {
 STRICT RULES — you MUST follow these exactly:
 1. Never claim "100%" confirmed, verified, or accurate prices. You don't know that.
 2. Always mention any unmatched items by name. Do not omit or gloss over them.
-3. Use the exact numbers provided — do not round or invent.
+3. Use the exact numbers provided — do not round or invent. Do not compute new dollar amounts (no sums, differences, savings or ranges); only quote amounts that appear below, each with the meaning given.
 4. Tone: warm, specific, honest.
 5. Write only the summary paragraph — no preamble, no subject line.${humorInstruction}
 
@@ -166,7 +176,7 @@ Plan facts:
 - ${unmatchedLine}
 - Stores searched:
 ${storeLines}
-- Total (with tax): $${total.toFixed(2)}
+- ${totalLine}
 - Prices: ${realCount} live (verified from store APIs or validated URLs); ${estimatedCount} estimated by AI`
 }
 
@@ -192,4 +202,20 @@ export function fallbackNarrative(facts: NarrativeFacts): string {
   const pricesLine = `${realCount} live price${realCount !== 1 ? 's' : ''} from store APIs; ${estimatedCount} AI-estimated.`
 
   return `${matchLine}${unmatchedLine} ${pricesLine}`
+}
+
+// ── ungroundedAmounts ────────────────────────────────────────────────────────
+
+/**
+ * Dollar amounts mentioned in a model-written narrative that are not among the
+ * plan's own figures (per-store subtotals and the plan total). A non-empty
+ * result means the narrative states a price the plan does not contain.
+ */
+export function ungroundedAmounts(narrative: string, facts: NarrativeFacts): string[] {
+  const known = new Set<string>([facts.total, ...facts.stores.map(s => s.subtotal)].map(n => n.toFixed(2)))
+  const found = narrative.match(/\$\s?\d[\d,]*(?:\.\d+)?/g) ?? []
+  return found.filter(raw => {
+    const n = Number(raw.replace(/[$,\s]/g, ''))
+    return !Number.isFinite(n) || !known.has(n.toFixed(2))
+  })
 }

@@ -66,6 +66,10 @@ export interface FirecrawlProductScrape {
 }
 
 export class FirecrawlClient {
+  /** Called with a human-readable message whenever a request fails, so callers
+   *  can report the failure instead of treating it as "no results". */
+  onError?: (message: string) => void
+
   constructor(
     private apiKey: string,
     /** Arrow wrapper avoids "Illegal invocation" on Cloudflare Workers. */
@@ -90,7 +94,8 @@ export class FirecrawlClient {
       })
       if (!res.ok) {
         const errBody = await res.text().catch(() => '<unreadable>')
-        console.warn('[firecrawl] scrape non-ok', res.status, errBody.slice(0, 200))
+        console.warn('[firecrawl] scrape non-ok', res.status, errBody)
+        this.onError?.(`Firecrawl scrape failed: HTTP ${res.status} ${errBody}`)
         return null
       }
       const data = (await res.json()) as {
@@ -110,6 +115,7 @@ export class FirecrawlClient {
       }
     } catch (err) {
       console.warn('[firecrawl] scrape threw', err instanceof Error ? err.message : err)
+      this.onError?.(`Firecrawl scrape failed: ${err instanceof Error ? err.message : String(err)}`)
       return null
     }
   }

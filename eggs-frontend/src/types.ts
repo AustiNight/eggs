@@ -53,7 +53,7 @@ export interface PlanDiagnostics {
     fallbackLlm: number
   }
   /** Every source that failed on this plan, with the upstream reason (absent on older plans). */
-  sourceErrors?: Array<{ source: 'kroger' | 'walmart' | 'web_research'; message: string }>
+  sourceErrors?: Array<{ source: 'kroger' | 'walmart' | 'web_research' | 'serper' | 'tavily' | 'firecrawl'; message: string }>
 }
 
 export interface Candidate {

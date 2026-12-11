@@ -28,6 +28,10 @@ export interface TavilyRawResponse {
 }
 
 export class TavilyClient {
+  /** Called with a human-readable message whenever a request fails, so callers
+   *  can report the failure instead of treating it as "no results". */
+  onError?: (message: string) => void
+
   constructor(
     private apiKey: string,
     /** Arrow wrapper avoids "Illegal invocation" on Cloudflare Workers. */
@@ -54,7 +58,8 @@ export class TavilyClient {
       })
       if (!res.ok) {
         const errBody = await res.text().catch(() => '<unreadable>')
-        console.warn('[tavily] search non-ok', res.status, errBody.slice(0, 200))
+        console.warn('[tavily] search non-ok', res.status, errBody)
+        this.onError?.(`Tavily search failed: HTTP ${res.status} ${errBody}`)
         return []
       }
       const data = (await res.json()) as { results?: Array<{ url?: string; title?: string; content?: string; score?: number }> }
@@ -63,6 +68,7 @@ export class TavilyClient {
         .map(r => ({ url: r.url as string, title: r.title ?? '', content: r.content ?? '', score: r.score ?? 0 }))
     } catch (err) {
       console.warn('[tavily] search threw', err instanceof Error ? err.message : err)
+      this.onError?.(`Tavily search failed: ${err instanceof Error ? err.message : String(err)}`)
       return []
     } finally {
       clearTimeout(t)

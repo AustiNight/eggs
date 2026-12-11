@@ -12,6 +12,10 @@ export interface ShoppingCandidate {
 }
 
 export class SerperClient {
+  /** Called with a human-readable message whenever a request fails, so callers
+   *  can report the failure instead of treating it as "no results". */
+  onError?: (message: string) => void
+
   constructor(
     private apiKey: string,
     private fetchImpl: typeof fetch = (input, init) => fetch(input, init),
@@ -35,7 +39,8 @@ export class SerperClient {
       })
       if (!res.ok) {
         const errBody = await res.text().catch(() => '<unreadable>')
-        console.warn('[serper] shopping non-ok', res.status, errBody.slice(0, 200))
+        console.warn('[serper] shopping non-ok', res.status, errBody)
+        this.onError?.(`Serper shopping search failed: HTTP ${res.status} ${errBody}`)
         return []
       }
       const data = (await res.json()) as { shopping?: Array<{ title?: string; price?: string; source?: string; link?: string }> }
@@ -47,6 +52,7 @@ export class SerperClient {
       }))
     } catch (err) {
       console.warn('[serper] shopping threw', err instanceof Error ? err.message : err)
+      this.onError?.(`Serper shopping search failed: ${err instanceof Error ? err.message : String(err)}`)
       return []
     } finally {
       clearTimeout(t)

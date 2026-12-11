@@ -9,6 +9,7 @@
 
 import { describe, it, expect } from 'vitest'
 import {
+  ungroundedAmounts,
   detectHumorOpportunity,
   buildNarrativePrompt,
   fallbackNarrative,
@@ -196,5 +197,28 @@ describe('fallbackNarrative', () => {
     const text = fallbackNarrative(facts)
     expect(text.length).toBeGreaterThan(0)
     expect(text).not.toContain('100%')
+  })
+})
+
+describe('ungroundedAmounts — narrative may only quote the plan\'s own figures', () => {
+  const facts = {
+    requested: 3, matched: 3, unmatchedNames: [],
+    stores: [
+      { name: 'Kroger', source: 'live Kroger API', subtotal: 28.77, itemsPriced: 2 },
+      { name: 'Walmart', source: 'live Walmart API', subtotal: 41.49, itemsPriced: 3 },
+    ],
+    total: 46.02, totalKind: 'best_basket' as const, realCount: 6, estimatedCount: 0,
+  }
+  it('accepts a narrative that only quotes subtotals and the total', () => {
+    expect(ungroundedAmounts('Kroger came to $28.77, Walmart $41.49; best basket $46.02 with tax.', facts)).toEqual([])
+  })
+  it('flags invented or recomputed amounts', () => {
+    expect(ungroundedAmounts('You save $12.72 and pay about $31.14 at Kroger.', facts)).toEqual(['$12.72', '$31.14'])
+  })
+  it('prompt labels the best-basket total as not belonging to a single store, and shows item coverage', () => {
+    const p = buildNarrativePrompt(facts)
+    expect(p).toContain('Best-basket total (with tax): $46.02')
+    expect(p).toContain('NOT the total at any single store')
+    expect(p).toContain('pre-tax subtotal $28.77 for the 2 of 3 items it had')
   })
 })
