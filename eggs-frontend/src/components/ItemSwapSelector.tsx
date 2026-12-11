@@ -8,6 +8,7 @@
 import React from 'react'
 import { ExternalLink, CheckCircle } from 'lucide-react'
 import type { Candidate } from '../types'
+import { ConfidenceBadge } from './ConfidenceBadge'
 
 interface ItemSwapSelectorProps {
   candidates: Candidate[]
@@ -99,6 +100,8 @@ const ItemSwapSelector: React.FC<ItemSwapSelectorProps> = ({
                   )}
                 </div>
                 <div className="text-xs text-slate-400 mt-0.5 truncate">{c.item.name}</div>
+                <div className="mt-0.5"><ConfidenceBadge confidence={c.item.confidence} provenance={c.item.provenance} /></div>
+                {c.item.quantityNote && <div className="text-[11px] text-slate-500 mt-0.5">{c.item.quantityNote}</div>}
                 {c.parsedSize && (
                   <div className="text-xs text-slate-500 mt-0.5">
                     Package: {c.parsedSize.quantity} {c.parsedSize.unit}

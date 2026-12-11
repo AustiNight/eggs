@@ -13,19 +13,19 @@ describe('ConfidenceBadge — WS1 provenance mapping', () => {
     expect(screen.getByText('Verified')).toBeInTheDocument()
   })
 
-  it('page_verified_unbound → Online price', () => {
+  it('page_verified_unbound → Website price', () => {
     render(<ConfidenceBadge confidence="estimated_with_source" provenance="page_verified_unbound" />)
-    expect(screen.getByText('Online price')).toBeInTheDocument()
+    expect(screen.getByText('Website price')).toBeInTheDocument()
   })
 
-  it('shopping_index → Online est. (no openable product page)', () => {
+  it('shopping_index → Google listing (no openable product page)', () => {
     render(<ConfidenceBadge confidence="estimated_with_source" provenance="shopping_index" />)
-    expect(screen.getByText('Online est.')).toBeInTheDocument()
+    expect(screen.getByText('Google listing')).toBeInTheDocument()
   })
 
-  it('model_estimate → Est.', () => {
+  it('model_estimate → AI estimate', () => {
     render(<ConfidenceBadge confidence="estimated" provenance="model_estimate" />)
-    expect(screen.getByText('Est.')).toBeInTheDocument()
+    expect(screen.getByText('AI estimate')).toBeInTheDocument()
   })
 
   it('provenance wins over confidence when both present', () => {

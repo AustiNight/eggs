@@ -9,7 +9,9 @@ interface Props {
 
 const PackageDetails: React.FC<Props> = ({ ingredient, item }) => {
   const pricedSize = item.pricedSize ?? null
-  const count = packagesNeeded(ingredient, pricedSize)
+  // The server's count is used when it sent one (it also handles items sold by
+  // count for a by-weight request); older plans are worked out here.
+  const count = item.packages ?? packagesNeeded(ingredient, pricedSize)
   const unitWord = count === 1 ? 'unit' : 'units'
 
   let perBaseText: string | null = null
@@ -20,7 +22,10 @@ const PackageDetails: React.FC<Props> = ({ ingredient, item }) => {
     )
   }
 
-  const note = comparisonNote(ingredient, pricedSize, count)
+  // The server's own note (shown by MatchDetails) replaces the local one.
+  const note = item.quantityNote !== undefined || item.amountComparable !== undefined
+    ? null
+    : comparisonNote(ingredient, pricedSize, count)
 
   if (!pricedSize) {
     return (

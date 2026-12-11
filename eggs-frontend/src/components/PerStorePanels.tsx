@@ -8,6 +8,7 @@ import React, { useState } from 'react'
 import { ShoppingCart, Car, ExternalLink, FileText, AlertCircle, Tag, ChevronDown, ChevronRight } from 'lucide-react'
 import type { StorePlan, StoreItem } from '../types'
 import { ConfidenceBadge } from './ConfidenceBadge'
+import MatchDetails, { NotFoundDetails } from './MatchDetails'
 
 interface PerStorePanelsProps {
   stores: StorePlan[]
@@ -25,15 +26,16 @@ function formatAge(epochMs: number): string {
 function ItemRow({ item }: { item: StoreItem }) {
   if (item.notAvailable) {
     return (
-      <tr className="opacity-40">
+      <tr className="opacity-70">
         <td className="py-2.5 text-slate-400 italic">
           <div className="flex items-center gap-1.5">
             <AlertCircle className="w-3 h-3 text-slate-600 shrink-0" />
             <span>{item.name}</span>
           </div>
+          <div className="not-italic mt-1"><NotFoundDetails item={item} /></div>
         </td>
         <td className="py-2.5 text-center text-slate-600 text-xs">—</td>
-        <td className="py-2.5 text-right text-slate-600 text-xs">Not carried</td>
+        <td className="py-2.5 text-right text-slate-500 text-xs">Not found</td>
         <td className="py-2.5 text-center text-slate-600 text-xs">—</td>
         <td className="py-2.5 text-right text-slate-600 text-xs">—</td>
         <td className="py-2.5 text-right text-slate-600 text-xs">—</td>
@@ -55,24 +57,28 @@ function ItemRow({ item }: { item: StoreItem }) {
             </span>
           )}
           {item.provenance === 'page_verified_unbound' && (
-            <span className="text-[10px] text-slate-500 italic">online price — not confirmed for this store</span>
+            <span className="text-[10px] text-slate-500 italic">price read from the store's website — not confirmed for this store</span>
           )}
           {item.provenance === 'shopping_index' && (
-            <span className="text-[10px] text-slate-500 italic">price seen online — no listing to open</span>
+            <span className="text-[10px] text-amber-300/80 italic">Google Shopping listing price — no product page to open</span>
           )}
           {item.provenance === 'model_estimate' && (
-            <span className="text-[10px] text-slate-500 italic">estimate — no source found</span>
+            <span className="text-[10px] text-amber-300/80 italic">AI estimate — not a price from the store</span>
           )}
           {item.verifiedAt && (
             <span className="text-[10px] text-slate-600">checked {formatAge(item.verifiedAt)}</span>
           )}
+          <MatchDetails item={item} />
         </div>
       </td>
       <td className="py-3 text-center text-slate-400">
         {item.quantity} <span className="text-slate-600 text-xs">{item.unit}</span>
       </td>
       <td className={`py-3 text-right font-mono font-bold ${item.provenance === 'model_estimate' || item.provenance === 'shopping_index' ? 'text-slate-500' : 'text-amber-400/90'}`}>
-        ${item.unitPrice.toFixed(2)}
+        ${item.lineTotal.toFixed(2)}
+        {(item.packages ?? 1) > 1 && (
+          <div className="text-[10px] font-normal text-slate-500">{item.packages} × ${item.unitPrice.toFixed(2)}</div>
+        )}
       </td>
       <td className="py-3 text-center">
         <ConfidenceBadge confidence={item.confidence} provenance={item.provenance} />
@@ -130,7 +136,7 @@ function StoreCard({ store, idx }: { store: StorePlan; idx: number }) {
               <span className={store.priceSource === 'ai_estimated' ? 'text-amber-400' : 'text-emerald-400'}>
                 · {store.priceSource === 'kroger_api' ? 'Live API'
                   : store.priceSource === 'walmart_api' ? 'Live API'
-                  : 'AI search'}
+                  : 'Web research + price check'}
               </span>
             </div>
           </div>
@@ -138,7 +144,7 @@ function StoreCard({ store, idx }: { store: StorePlan; idx: number }) {
         <div className="flex items-center gap-3">
           <div className="text-right">
             <span className="block font-bold text-white text-base">${store.grandTotal.toFixed(2)}</span>
-            <span className="text-xs text-slate-500">Includes est. tax</span>
+            <span className="text-xs text-slate-500">Includes assumed tax</span>
           </div>
           {expanded
             ? <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
@@ -155,7 +161,7 @@ function StoreCard({ store, idx }: { store: StorePlan; idx: number }) {
                 <tr className="text-left text-slate-500 border-b border-slate-800 text-xs uppercase tracking-wide">
                   <th className="pb-2 font-medium">Item</th>
                   <th className="pb-2 font-medium text-center w-16">Qty</th>
-                  <th className="pb-2 font-medium text-right w-24">Unit Price</th>
+                  <th className="pb-2 font-medium text-right w-24">Cost</th>
                   <th className="pb-2 font-medium text-center w-20">Source</th>
                   <th className="pb-2 font-medium text-right w-20">Shop</th>
                   <th className="pb-2 font-medium text-right w-20">Proof</th>
@@ -172,7 +178,7 @@ function StoreCard({ store, idx }: { store: StorePlan; idx: number }) {
                   <td className="pt-3 text-right text-xs text-slate-500 font-mono">${store.subtotal.toFixed(2)}</td>
                 </tr>
                 <tr>
-                  <td colSpan={5} className="pt-1 text-right text-xs text-slate-500">Est. Tax (8.25%)</td>
+                  <td colSpan={5} className="pt-1 text-right text-xs text-slate-500">Tax, assumed flat 8.25%</td>
                   <td className="pt-1 text-right text-xs text-slate-500 font-mono">${store.estimatedTax.toFixed(2)}</td>
                 </tr>
               </tfoot>

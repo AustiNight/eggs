@@ -191,7 +191,7 @@ const LegacyPlanView: React.FC<LegacyPlanViewProps> = ({ plan, onReset, eventId,
                       <td className="pt-3 text-right text-xs text-slate-500 font-mono">${store.subtotal.toFixed(2)}</td>
                     </tr>
                     <tr>
-                      <td colSpan={5} className="pt-1 text-right text-xs text-slate-500">Est. Tax (8.25%)</td>
+                      <td colSpan={5} className="pt-1 text-right text-xs text-slate-500">Tax, assumed flat 8.25%</td>
                       <td className="pt-1 text-right text-xs text-slate-500 font-mono">${store.estimatedTax.toFixed(2)}</td>
                     </tr>
                   </tfoot>

@@ -99,6 +99,8 @@ export interface WinnerResult {
   eligibleCandidates: Candidate[]
   allCandidates: Candidate[]
   warning?: 'avoid_brand_lock_conflict' | 'all_avoided_fallback'
+  /** What the shopper asked for, in their own words and units (2026-12+ plans). */
+  requested?: { name: string; quantity: number; unit: string }
 }
 
 export interface UserProfile {
@@ -211,6 +213,44 @@ export interface StoreItem {
   verifiedAt?: number
   /** retailerStoreId the binding assertion confirmed, when provenance==='store_page_verified'. */
   verifiedStoreId?: string
+
+  // ── 2026-12: what was matched, and how the cost was worked out (absent on older plans) ──
+  /** The store's own size text for the product ("12 ct / 24 oz"). */
+  sizeText?: string
+  /** Why this product counts as the requested item. */
+  matchNote?: string
+  /** Variants the shopper did not ask for (organic, lactose free…). */
+  variants?: string[]
+  /** Packages needed to cover the requested amount. */
+  packages?: number
+  amountComparable?: boolean
+  amountApproximate?: boolean
+  /** How the amount was worked out (bigger pack, estimate). */
+  quantityNote?: string
+  /** Things to know about where this price came from. */
+  priceNotes?: string[]
+  outOfStock?: boolean
+  /** For notAvailable items: why. */
+  notFoundReason?: string
+  /** For notAvailable items: the nearest product seen and why it is not a match. */
+  closestSeen?: { name: string; price: number; sizeText: string; reason: string; productUrl?: string }
+}
+
+/** Where a price comes from, as shown to the shopper. */
+export type PriceBasis = 'store_api' | 'product_page' | 'shopping_listing' | 'ai_estimate'
+
+export interface TotalBasis {
+  store_api: { amount: number; count: number }
+  product_page: { amount: number; count: number }
+  shopping_listing: { amount: number; count: number }
+  ai_estimate: { amount: number; count: number }
+  notFound: string[]
+}
+
+/** The limits a search ran under; every value that differs by tier is listed. */
+export interface PlanLimits {
+  tier: 'free' | 'pro'
+  items: Array<{ label: string; yours: string; free: string; pro: string }>
 }
 
 export interface ShoppingPlanRecord {
@@ -251,6 +291,8 @@ export interface ShoppingPlan {
     specs?: ShoppableItemSpecMirror[]
     /** Plan-run diagnostics — present on P3.1+ plans. */
     diagnostics?: PlanDiagnostics
+    /** The limits this search ran under (2026-12+ plans). */
+    limits?: PlanLimits
   }
   ingredients: IngredientLine[]
   stores: StorePlan[]
@@ -270,6 +312,14 @@ export interface ShoppingPlan {
       /** Real cause of an AI failure (absent on older plans). */
       detail?: string
     }
+    /** How much of the best-basket subtotal rests on each kind of price (2026-12+). */
+    totalBasis?: TotalBasis
+    /** The tax figure is an assumption, not a lookup. */
+    taxAssumption?: { rate: number; note: string }
+    /** Stores that were found but are not in this plan, and why. */
+    storesNotShown?: Array<{ storeName: string; reason: string }>
+    /** Plain-words notices about this plan (limits applied, price caveats). */
+    notices?: string[]
   }
   /** Per-item best-value winners — present on M9+ SHOPPING_V2 plans. */
   winners?: WinnerResult[]

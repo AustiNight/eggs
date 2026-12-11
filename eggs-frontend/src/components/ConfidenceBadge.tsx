@@ -22,11 +22,12 @@ export const PROVENANCE_LABELS: Record<string, { label: string; color: string }>
   store_page_verified:   { label: 'Verified',     color: '#34d399' },
   // "Online price" is reserved for rows that link to a real product listing
   // (page fetched + exact price confirmed on it), just not store-scoped.
-  page_verified_unbound: { label: 'Online price', color: '#fbbf24' },
+  page_verified_unbound: { label: 'Website price', color: '#fbbf24' },
   // shopping_index has a price from an online listing index but NO openable
   // product page — estimate-tier (gray), but distinct from a pure model guess.
-  shopping_index:        { label: 'Online est.',  color: '#94a3b8' },
-  model_estimate:        { label: 'Est.',         color: '#94a3b8' },
+  shopping_index:        { label: 'Google listing', color: '#fbbf24' },
+  // An AI figure with no source. Amber, not gray: it must not be overlooked.
+  model_estimate:        { label: 'AI estimate',  color: '#f59e0b' },
 }
 
 export function ConfidenceBadge({ confidence, provenance }: { confidence: string; provenance?: string }) {

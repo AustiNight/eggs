@@ -14,6 +14,8 @@ import type { WinnerResult, Candidate } from '../types'
 import ItemSwapSelector from './ItemSwapSelector'
 import SubstituteBadge from './SubstituteBadge'
 import PackageDetails from './PackageDetails'
+import MatchDetails, { NotFoundDetails } from './MatchDetails'
+import { ConfidenceBadge } from './ConfidenceBadge'
 
 interface BestBasketListProps {
   winners: WinnerResult[]
@@ -64,8 +66,12 @@ function WinnerRow({
   onSwap,
   onCloseSwap
 }: WinnerRowProps) {
-  const { spec, eligibleCandidates, warning } = winnerResult
+  const { spec, eligibleCandidates, warning, requested, allCandidates } = winnerResult
   const w = displayedWinner
+  // The amount is the shopper's own ("1 gallon"); older plans only have the spec.
+  const asked = requested ?? { name: spec.displayName, quantity: spec.quantity, unit: spec.unit }
+  // When nothing was found anywhere: each store's reason and closest product.
+  const notFoundAt = w ? [] : allCandidates.filter(c => c.item.notFoundReason || c.item.closestSeen)
 
   return (
     <div className="border border-slate-700 rounded-xl overflow-visible">
@@ -78,11 +84,11 @@ function WinnerRow({
         {/* Item name */}
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-1 flex-wrap">
-            <span className="font-medium text-white text-sm">{spec.displayName}</span>
+            <span className="font-medium text-white text-sm">{asked.name}</span>
             {warning && <AvoidBrandIcon warning={warning} brand={spec.brand} />}
           </div>
           <div className="text-xs text-slate-500 mt-0.5">
-            {spec.quantity} {spec.unit}
+            {asked.quantity} {asked.unit}
             {spec.brand && (
               <span className="ml-1.5 text-slate-600">· {spec.brand}</span>
             )}
@@ -102,7 +108,10 @@ function WinnerRow({
             {/* Price */}
             <div className="text-right min-w-[72px]">
               <div className="font-bold text-amber-400 font-mono text-sm">${w.item.lineTotal.toFixed(2)}</div>
-              <div className="text-xs text-slate-500">${w.item.unitPrice.toFixed(2)} ea</div>
+              <div className="text-xs text-slate-500">
+                {(w.item.packages ?? 1) > 1 ? `${w.item.packages} × ` : ''}${w.item.unitPrice.toFixed(2)}
+              </div>
+              <div className="mt-0.5"><ConfidenceBadge confidence={w.item.confidence} provenance={w.item.provenance} /></div>
             </div>
 
             {/* Shop link */}
@@ -120,7 +129,7 @@ function WinnerRow({
             </div>
           </>
         ) : (
-          <div className="text-sm text-slate-500 italic">No match found</div>
+          <div className="text-sm text-slate-400 italic">Not found at any store</div>
         )}
 
         {/* Swap toggle */}
@@ -152,7 +161,18 @@ function WinnerRow({
             )}
             {w.alignmentGrade && <SubstituteBadge grade={w.alignmentGrade} />}
           </div>
-          <PackageDetails ingredient={spec} item={w.item} />
+          <PackageDetails ingredient={asked} item={w.item} />
+          <div className="mt-1"><MatchDetails item={w.item} /></div>
+        </div>
+      )}
+      {!w && notFoundAt.length > 0 && (
+        <div className="px-4 pb-3 pt-1 bg-slate-800/70 space-y-1.5">
+          {notFoundAt.map((c, i) => (
+            <div key={i}>
+              <div className="text-xs text-slate-400">{c.storeName}</div>
+              <NotFoundDetails item={c.item} />
+            </div>
+          ))}
         </div>
       )}
 

@@ -18,9 +18,11 @@ import LegacyPlanView from './LegacyPlanView'
 import BestBasketList from './BestBasketList'
 import CostBreakdownChart, { type StoreTotal } from './CostBreakdownChart'
 import PerStorePanels from './PerStorePanels'
-import VerifiedTotals from './VerifiedTotals'
 import DiagnosticsDisclosure from './DiagnosticsDisclosure'
 import SourceErrorsNotice from './SourceErrorsNotice'
+import TotalBasisNote from './TotalBasisNote'
+import PlanNotices from './PlanNotices'
+import { basisOfBasket } from '../lib/priceBasis'
 
 interface PlanResultProps {
   plan: ShoppingPlan
@@ -93,6 +95,10 @@ function BestBasketView({ plan, winners, onReset, eventId, getToken }: BestBaske
     [winnerOverrides, winners]
   )
 
+  // How much of the displayed total rests on each kind of price (follows swaps).
+  const basis = useMemo(() => basisOfBasket(winners, winnerOverrides), [winners, winnerOverrides])
+  const estimatedInBasket = basis.ai_estimate.count + basis.shopping_listing.count
+
   // Compute per-store cost totals for the pie chart
   const storeTotals: StoreTotal[] = useMemo(() => {
     const totals = new Map<string, number>()
@@ -120,9 +126,9 @@ function BestBasketView({ plan, winners, onReset, eventId, getToken }: BestBaske
         <div className="flex items-center gap-2">
           <Activity className="w-4 h-4 text-emerald-400" />
           <span>
-            <strong className="text-white">{plan.summary.realPriceCount}</strong> live prices
+            <strong className="text-white">{plan.summary.realPriceCount}</strong> store-confirmed prices
             {plan.summary.estimatedPriceCount > 0 && (
-              <> · <strong className="text-amber-400">{plan.summary.estimatedPriceCount}</strong> estimated</>
+              <> · <strong className="text-amber-400">{plan.summary.estimatedPriceCount}</strong> not confirmed (website, listing or AI estimate)</>
             )}
           </span>
         </div>
@@ -136,6 +142,11 @@ function BestBasketView({ plan, winners, onReset, eventId, getToken }: BestBaske
             <h2 className="text-2xl font-bold text-white mb-1">Best Basket</h2>
             <p className="text-slate-400 text-sm">
               Lowest-cost combination across all searched stores.
+              {estimatedInBasket > 0 && (
+                <> <span className="text-amber-300" data-testid="hero-estimate-flag">
+                  {estimatedInBasket} of {winners.length} item{winners.length !== 1 ? 's' : ''} in it {estimatedInBasket === 1 ? 'is' : 'are'} priced from an estimate or unchecked listing.
+                </span></>
+              )}
               {Object.keys(winnerOverrides).length > 0 && (
                 <> · <span className="text-amber-400">{Object.keys(winnerOverrides).length} item{Object.keys(winnerOverrides).length !== 1 ? 's' : ''} swapped</span></>
               )}
@@ -149,7 +160,9 @@ function BestBasketView({ plan, winners, onReset, eventId, getToken }: BestBaske
               <span className="text-sm text-emerald-400 font-mono mb-1">Savings: ${savings.toFixed(2)}</span>
             )}
             <div className="text-4xl font-bold text-white tracking-tighter">${displayedTotal.toFixed(2)}</div>
-            <span className="text-xs text-slate-500 uppercase tracking-widest mt-1">Total w/ Tax</span>
+            <span className="text-xs text-slate-500 uppercase tracking-widest mt-1">
+              {estimatedInBasket > 0 ? 'Total w/ assumed tax · part estimated' : 'Total w/ assumed tax'}
+            </span>
             <span className="text-[10px] text-slate-600">
               Subtotal: ${round2(displayedTotal / (1 + TAX_RATE)).toFixed(2)}
             </span>
@@ -159,6 +172,13 @@ function BestBasketView({ plan, winners, onReset, eventId, getToken }: BestBaske
               </span>
             )}
           </div>
+        </div>
+        <div className="relative z-10">
+          <TotalBasisNote basis={basis} />
+          <p className="mt-2 text-[11px] text-slate-500" data-testid="tax-assumption">
+            {plan.summary.taxAssumption?.note
+              ?? 'Tax is an assumption: a flat 8.25% applied to every item, not looked up for your address or per item.'}
+          </p>
         </div>
         {plan.instacartUrl && (
           <div className="mt-4 relative z-10">
@@ -174,8 +194,8 @@ function BestBasketView({ plan, winners, onReset, eventId, getToken }: BestBaske
         )}
       </div>
 
-      {/* WS1: verified-vs-estimated total split */}
-      <VerifiedTotals stores={plan.stores} />
+      {/* Stores left out, limits applied, and the account's limits */}
+      <PlanNotices plan={plan} />
 
       {/* P4.1: Store-count shortfall notice */}
       {plan.summary.storeShortfall && (
@@ -222,7 +242,7 @@ function BestBasketView({ plan, winners, onReset, eventId, getToken }: BestBaske
           </li>
           <li className="flex items-start gap-2">
             <ArrowRight className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
-            <span>Best basket picks the cheapest per-item winner across all stores, respecting your brand preferences.</span>
+            <span>Best basket picks, per item, the matching product that costs least for the amount you asked for, across all stores, respecting your brand preferences. AI estimates and unchecked listing prices can win a slot; each is labelled and counted in the note under the total.</span>
           </li>
           <li className="flex items-start gap-2">
             <ArrowRight className="w-4 h-4 text-emerald-500 mt-0.5 shrink-0" />
@@ -237,9 +257,9 @@ function BestBasketView({ plan, winners, onReset, eventId, getToken }: BestBaske
                   })
                 const apiList = [...new Set(apiSources)].join(' + ')
                 const source = apiList || 'direct APIs'
-                return `${plan.summary.realPriceCount} live price${plan.summary.realPriceCount !== 1 ? 's' : ''} from ${source}.`
+                return `${plan.summary.realPriceCount} store-confirmed price${plan.summary.realPriceCount !== 1 ? 's' : ''} from ${source}.`
               })()}
-              {plan.summary.estimatedPriceCount > 0 && ` ${plan.summary.estimatedPriceCount} AI estimated.`}
+              {plan.summary.estimatedPriceCount > 0 && ` ${plan.summary.estimatedPriceCount} not confirmed for the store (website prices, Google listings, AI estimates).`}
             </span>
           </li>
           {plan.meta.budgetMode === 'ceiling' && plan.meta.budgetCeiling && (
