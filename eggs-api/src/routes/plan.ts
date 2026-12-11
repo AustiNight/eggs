@@ -77,7 +77,10 @@ export function computeLineTotal(
   // Dimension mismatch (e.g. count spec vs mass package) — buy 1 package
   if (qtyInPkgUnits === null) return Math.round(unitPrice * 100) / 100
 
-  const packagesNeeded = Math.max(1, Math.ceil(qtyInPkgUnits / pricedSize.quantity))
+  // Unit conversion leaves float dust (1 gal → 128.0000001 fl oz). Without the
+  // tolerance an exact fit rounds up to an extra package and doubles the price.
+  const ratio = qtyInPkgUnits / pricedSize.quantity
+  const packagesNeeded = Math.max(1, Math.ceil(ratio - 1e-6 * Math.max(1, ratio)))
   return Math.round(unitPrice * packagesNeeded * 100) / 100
 }
 

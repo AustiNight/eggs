@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { validateAndNormalizeAiItems, applyDiscoveryResult, sizeFromTitle, downgradeUnverified, coerceToolStores, searchNonApiStores } from './plan.js'
+import { validateAndNormalizeAiItems, applyDiscoveryResult, sizeFromTitle, downgradeUnverified, coerceToolStores, searchNonApiStores, computeLineTotal } from './plan.js'
 import { extractContent } from '../providers/anthropic.js'
 import type { CompletionResult, ModelProvider } from '../providers/index.js'
 import type { StoreItem, StoreIdentity } from '../types/index.js'
@@ -476,5 +476,24 @@ describe('searchNonApiStores — additional-store count', () => {
     expect(r.pass1Failed).toBe(false)
     expect(r.pass2Failed).toBe(false)
     expect(r.skippedReason).toContain('already filled')
+  })
+})
+
+
+// ── Live 2026-12-11 (plan 69e52aa9): Walmart's 1-gallon milk ($3.30) was billed
+// as two jugs ($6.60) for "1 gal", because 1 gal converts to 128.0000…x fl oz
+// and the package count was rounded up. The best basket then picked a dearer store.
+
+describe('computeLineTotal — exact-fit packages are not doubled by float error', () => {
+  it('1 gal needed, 128 fl oz jug → one jug', () => {
+    expect(computeLineTotal(3.3, { quantity: 1, unit: 'gal' }, { quantity: 128, unit: 'fl_oz' })).toBe(3.3)
+  })
+  it('1 lb needed, 16 oz pack → one pack; 2 gal needed → two jugs', () => {
+    expect(computeLineTotal(7.49, { quantity: 1, unit: 'lb' }, { quantity: 16, unit: 'oz' })).toBe(7.49)
+    expect(computeLineTotal(3.3, { quantity: 2, unit: 'gal' }, { quantity: 128, unit: 'fl_oz' })).toBe(6.6)
+  })
+  it('still rounds up when genuinely more than one package is needed', () => {
+    expect(computeLineTotal(2, { quantity: 1.01, unit: 'gal' }, { quantity: 128, unit: 'fl_oz' })).toBe(4)
+    expect(computeLineTotal(0.2, { quantity: 1, unit: 'lb' }, { quantity: 113, unit: 'g' })).toBe(1)
   })
 })
