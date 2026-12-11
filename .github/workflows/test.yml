@@ -72,6 +72,9 @@ jobs:
           PLAYWRIGHT_BASE_URL: ${{ secrets.PLAYWRIGHT_STAGING_URL }}
           TEST_USER_EMAIL: ${{ secrets.TEST_USER_EMAIL }}
           TEST_USER_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+      - name: Keep session data out of the uploaded report
+        if: always()
+        run: bash e2e/check-upload.sh playwright-report
       - uses: actions/upload-artifact@v4
         if: always()
         with:

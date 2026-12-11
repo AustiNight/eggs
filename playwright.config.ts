@@ -20,9 +20,17 @@ export default defineConfig({
   use: {
     baseURL: process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:5173',
     storageState: 'e2e/.auth/user.json',
-    trace: 'on-first-retry',
-    screenshot: 'only-on-failure',
-    video: 'retain-on-failure'
+    // No traces and no videos. These tests run signed in, and a trace records
+    // every request with its cookies and Authorization header plus the browser
+    // storage, i.e. the test account's live session. The report is uploaded as
+    // a workflow artifact of a PUBLIC repository, so a trace would publish that
+    // session. For a trace while debugging on your own machine, pass
+    // `--trace on` on the command line and do not upload the result.
+    // e2e/check-upload.sh enforces this before every artifact upload.
+    trace: 'off',
+    video: 'off',
+    // A still image of the page at the moment of failure; holds no cookies or tokens.
+    screenshot: 'only-on-failure'
   },
 
   projects: [
