@@ -1,4 +1,4 @@
-import { chromium, type FullConfig } from '@playwright/test'
+import { chromium, devices, type FullConfig } from '@playwright/test'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 
@@ -30,23 +30,33 @@ export default async function globalSetup(config: FullConfig): Promise<void> {
 
   const browser = await chromium.launch()
   try {
-    const page = await browser.newPage({ baseURL })
-    await page.goto('/sign-in')
-    await page.getByLabel(/email/i).fill(email)
-    await page.getByLabel(/^password$/i).fill(password)
-    await page.getByRole('button', { name: /sign in|continue/i }).click()
+    // Same browser identity as the tests' "chromium" project (a plain launch announces itself as HeadlessChrome).
+    const page = await browser.newPage({ ...devices['Desktop Chrome'], baseURL })
+    let step = 'open /sign-in'
     try {
+      await page.goto('/sign-in')
+      step = 'fill the email field'
+      await page.getByLabel(/email/i).fill(email)
+      step = 'fill the password field'
+      await page.getByLabel(/^password$/i).fill(password)
+      step = 'submit'
+      await page.getByRole('button', { name: /sign in|continue/i }).click()
+      step = 'reach the dashboard'
       await page.waitForURL('**/dashboard', { timeout: 30000 })
-    } catch {
+    } catch (e) {
       // Report what the page says, with anything that could be a credential removed.
-      const said = (await page.locator('[role="alert"], .cl-formFieldErrorText, .cl-alertText, .cl-alert').allInnerTexts().catch(() => []))
+      // (Typed values are not part of a page's inner text, and are stripped anyway.)
+      const clean = (t: string) => t.split(email).join('<email>').split(password).join('<password>')
+      const alerts = (await page.locator('[role="alert"], .cl-formFieldErrorText, .cl-alertText, .cl-alert').allInnerTexts().catch(() => []))
         .map(t => t.trim()).filter(Boolean).join(' | ')
-        .split(email).join('<email>').split(password).join('<password>')
+      const body = (await page.locator('body').innerText().catch(() => '')).replace(/\s+/g, ' ').trim()
       const where = page.url().split('?')[0]
+      const cause = clean(String((e as Error).message ?? e).split('\n')[0])
       throw new Error(
-        `E2E sign-in did not reach the dashboard (stopped at ${where}). ` +
-        (said ? `The page said: "${said}"` : 'The page showed no error message.') +
-        ' Check the TEST_USER_EMAIL / TEST_USER_PASSWORD repository secrets and the account\'s state in Clerk.',
+        `E2E sign-in failed at step "${step}" (page: ${where}; ${cause}). ` +
+        (alerts ? `The page said: "${clean(alerts)}". ` : '') +
+        `Visible page text: "${clean(body)}". ` +
+        'Check the PLAYWRIGHT_STAGING_URL / TEST_USER_EMAIL / TEST_USER_PASSWORD repository secrets and the account\'s state in Clerk.',
       )
     }
     mkdirSync(dirname(AUTH_STATE), { recursive: true })
